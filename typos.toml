@@ -1,0 +1,8 @@
+[default]
+locale = "en-gb"
+
+[default.extend-identifiers]
+Serialize = "Serialize"
+QuantizedMatmulOptions = "QuantizedMatmulOptions"
+quantized_matmul = "quantized_matmul"
+cargoArtifacts = "cargoArtifacts"

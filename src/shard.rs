@@ -1,0 +1,256 @@
+use std::{
+    collections::BTreeMap, fs::File, io::Read, ops::Range, os::unix::fs::FileExt, path::Path,
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+const HEADER_LIMIT: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
+pub enum Dtype {
+    F32,
+    I8,
+    U8,
+}
+
+impl Dtype {
+    fn size(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::I8 | Self::U8 => 1,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct Entry {
+    dtype: Dtype,
+    shape: Vec<usize>,
+    data_offsets: [usize; 2],
+}
+
+impl Entry {
+    fn bytes(&self) -> Result<usize> {
+        ensure!(
+            !self.shape.is_empty() && !self.shape.contains(&0),
+            "empty tensor"
+        );
+        self.shape
+            .iter()
+            .try_fold(self.dtype.size(), |n, &d| n.checked_mul(d))
+            .context("shape overflows address space")
+    }
+}
+
+#[derive(Debug)]
+pub struct Shard {
+    file: File,
+    entries: BTreeMap<String, Entry>,
+    base: u64,
+    pub payload: usize,
+}
+
+impl Shard {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::parse(File::open(path).with_context(|| format!("opening {}", path.display()))?)
+            .with_context(|| format!("reading {}", path.display()))
+    }
+
+    fn parse(mut file: File) -> Result<Self> {
+        let mut prefix = [0; 8];
+        file.read_exact(&mut prefix)?;
+        let size = usize::try_from(u64::from_le_bytes(prefix))?;
+        ensure!(
+            (2..=HEADER_LIMIT).contains(&size),
+            "invalid safetensors header length {size}"
+        );
+        let mut header = vec![0; size];
+        file.read_exact(&mut header)?;
+        let mut raw: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header)?;
+        raw.remove("__metadata__");
+        let entries = raw
+            .into_iter()
+            .map(|(name, raw)| {
+                let item: Entry = serde_json::from_value(raw)
+                    .with_context(|| format!("bad tensor descriptor {name}"))?;
+                Ok((name, item))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        ensure!(!entries.is_empty(), "empty shard");
+        let mut sorted: Vec<_> = entries.iter().collect();
+        sorted.sort_unstable_by_key(|(_, e)| e.data_offsets[0]);
+        let mut end = 0;
+        for (name, e) in sorted {
+            let [lo, hi] = e.data_offsets;
+            ensure!(
+                lo == end && hi.checked_sub(lo) == Some(e.bytes()?),
+                "invalid or overlapping range for {name}"
+            );
+            end = hi;
+        }
+        let base = (8 + size) as u64;
+        ensure!(
+            file.metadata()?.len().checked_sub(base) == Some(end as u64),
+            "shard length differs from header"
+        );
+        Ok(Self {
+            file,
+            entries,
+            base,
+            payload: end,
+        })
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.keys()
+    }
+
+    fn entry(&self, name: &str) -> Result<&Entry> {
+        self.entries
+            .get(name)
+            .with_context(|| format!("missing tensor {name}"))
+    }
+
+    pub fn shape(&self, name: &str) -> Result<&[usize]> {
+        Ok(&self.entry(name)?.shape)
+    }
+
+    pub fn expect(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<()> {
+        let e = self.entry(name)?;
+        ensure!(
+            (e.dtype, &e.shape[..]) == (dtype, shape),
+            "{name}: expected {dtype:?} {shape:?}, found {:?} {:?}",
+            e.dtype,
+            e.shape
+        );
+        Ok(())
+    }
+
+    fn read_rows<T: bytemuck::Pod>(&self, name: &str, range: Range<usize>) -> Result<Vec<T>> {
+        let e = self.entry(name)?;
+        let count = e.shape[0];
+        ensure!(
+            range.start < range.end && range.end <= count,
+            "invalid slice {range:?} of {name} ({count})"
+        );
+        let stride = e.bytes()? / count;
+        let offset = e.data_offsets[0] + stride * range.start;
+        let size = size_of::<T>();
+        ensure!(stride.is_multiple_of(size), "misaligned rows in {name}");
+        let mut data = vec![T::zeroed(); (stride / size) * range.len()];
+        self.file
+            .read_exact_at(
+                bytemuck::cast_slice_mut(&mut data),
+                self.base + offset as u64,
+            )
+            .with_context(|| format!("reading {name} rows {range:?}"))?;
+        Ok(data)
+    }
+
+    pub fn bytes(&self, name: &str, range: Range<usize>) -> Result<Vec<u8>> {
+        self.read_rows(name, range)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub fn words(&self, name: &str, range: Range<usize>) -> Result<Vec<u32>> {
+        ensure!(
+            self.entry(name)?.dtype == Dtype::I8,
+            "expected packed nibbles in {name}"
+        );
+        self.read_rows(name, range)
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn floats(&self, name: &str, range: Range<usize>) -> Result<Vec<f32>> {
+        ensure!(
+            self.entry(name)?.dtype == Dtype::F32,
+            "expected F32 in {name}"
+        );
+        let floats = self.read_rows::<f32>(name, range)?;
+        ensure!(
+            floats.iter().all(|x| x.is_finite()),
+            "non-finite value in {name}"
+        );
+        Ok(floats)
+    }
+}
+
+#[cfg(any(
+    test,
+    all(feature = "metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub fn write_tensors(
+    file: &mut impl std::io::Write,
+    tensors: &[(&str, &[usize], &[f32])],
+) -> Result<()> {
+    let mut entries = BTreeMap::new();
+    let mut pos = 0;
+    for &(name, shape, values) in tensors {
+        let end = pos + std::mem::size_of_val(values);
+        let e = Entry {
+            dtype: Dtype::F32,
+            shape: shape.to_vec(),
+            data_offsets: [pos, end],
+        };
+        ensure!(
+            e.bytes()? == end - pos && values.iter().all(|x| x.is_finite()),
+            "invalid {name} output"
+        );
+        ensure!(entries.insert(name, e).is_none(), "duplicate tensor {name}");
+        pos = end;
+    }
+    let mut header = serde_json::to_vec(&entries)?;
+    header.resize(header.len().next_multiple_of(8), b' ');
+    file.write_all(&(header.len() as u64).to_le_bytes())?;
+    file.write_all(&header)?;
+    for (_, _, values) in tensors {
+        file.write_all(bytemuck::cast_slice(values))?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn selecting_an_expert_reads_exactly_the_requested_rows() -> Result<()> {
+        let mut f = tempfile::NamedTempFile::new()?;
+        write_tensors(
+            &mut f,
+            &[
+                ("z", &[1], &[9.]),
+                ("a", &[3, 2], &[1., 2., 3., 4., 5., 6.]),
+            ],
+        )?;
+        let s = Shard::open(f.path())?;
+        assert_eq!(s.floats("a", 1..2)?, [3., 4.]);
+        assert_eq!(s.bytes("a", 0..1)?.len(), 8);
+        assert!(s.bytes("a", 2..4).is_err());
+        assert!(s.floats("a", 1..1).is_err());
+        f.as_file().set_len(f.as_file().metadata()?.len() - 1)?;
+        assert!(Shard::open(f.path()).is_err());
+        assert!(s.floats("a", 2..3).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_overlaps_and_integer_overflow_before_any_tensor_reads() -> Result<()> {
+        for header in [
+            r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"y":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#,
+            r#"{"x":{"dtype":"F32","shape":[18446744073709551615,2],"data_offsets":[0,4]}}"#,
+            r#"{"x":{"dtype":"F32","shape":[1],"data_offsets":[4,0]}}"#,
+        ] {
+            let mut f = tempfile::NamedTempFile::new()?;
+            f.write_all(&(header.len() as u64).to_le_bytes())?;
+            f.write_all(header.as_bytes())?;
+            f.write_all(&[0; 4])?;
+            assert!(Shard::open(f.path()).is_err());
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,242 @@
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use anyhow::{Context, Result, ensure};
+use clap::Args;
+
+use crate::{
+    clip::{Plan, Request},
+    engine,
+    model::{MAGI2, Model},
+};
+
+pub fn python_tool(script: impl AsRef<Path>) -> Command {
+    let python = env::var_os("MAGI2_PYTHON").unwrap_or_else(|| "python3".into());
+    let tools = env::var_os("MAGI2_TOOLS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("tools"));
+    let mut command = Command::new(python);
+    command.arg("-B").arg(tools.join(script));
+    command
+}
+
+#[derive(Args)]
+pub struct Weights {
+    /// Directory to inspect or populate.
+    #[arg(long)]
+    models: PathBuf,
+    /// Include the optional first-frame encoder.
+    #[arg(long)]
+    i2v: bool,
+    /// Download the selected models (roughly 300 GB).
+    #[arg(long)]
+    download: bool,
+}
+
+impl Weights {
+    fn command(&self, backend: &Path) -> Command {
+        let mut cmd = python_tool(backend.join("download.py"));
+        cmd.arg("--models-dir").arg(&self.models).args([
+            "--format",
+            "int4",
+            "--text-encoder",
+            "bf16",
+        ]);
+        if self.i2v {
+            cmd.arg("--i2v");
+        }
+        if !self.download {
+            cmd.arg("--dry-run");
+        }
+        cmd
+    }
+
+    pub fn run(self) -> Result<()> {
+        let backend = env::var_os("MAGI2_BACKEND")
+            .context("run via the default flake package to use the model downloader")?;
+        let status = self
+            .command(&fs::canonicalize(backend)?)
+            .status()
+            .context("starting the model downloader")?;
+        ensure!(
+            status.success(),
+            "model query or download failed ({status})"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Args)]
+pub struct Sample {
+    #[command(flatten)]
+    clip: Request,
+    /// Directory containing the INT4 ConvRot index and shards.
+    #[arg(long)]
+    model: PathBuf,
+    /// F32 prompt features, video and audio noise, and optional first frame.
+    #[arg(long)]
+    input: PathBuf,
+    /// New safetensors file for the denoised video and audio.
+    #[arg(long)]
+    out: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Generate {
+    #[command(flatten)]
+    clip: Request,
+    /// Root directory created by the weights command.
+    #[arg(long)]
+    models: PathBuf,
+    /// UTF-8 file containing the prompt.
+    #[arg(long)]
+    prompt_file: PathBuf,
+    /// Use this image as the initial frame.
+    #[arg(long)]
+    image: Option<PathBuf>,
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// New MP4 file with synchronised audio.
+    #[arg(long)]
+    out: PathBuf,
+    /// Override the pinned ComfyUI-MAGI2Wrapper source directory.
+    #[arg(long)]
+    backend: Option<PathBuf>,
+}
+
+fn output(path: &Path, suffix: &str) -> Result<tempfile::NamedTempFile> {
+    ensure!(!path.try_exists()?, "{} already exists", path.display());
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tempfile::Builder::new()
+        .prefix(".magi2-")
+        .suffix(suffix)
+        .tempfile_in(dir)
+        .with_context(|| format!("creating a temporary file in {}", dir.display()))
+}
+
+fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    ensure!(file.path().metadata()?.len() != 0, "empty output");
+    file.persist_noclobber(path)
+        .with_context(|| format!("saving {}", path.display()))?;
+    Ok(())
+}
+
+impl Sample {
+    pub fn run(self) -> Result<()> {
+        let plan = self.clip.plan()?;
+        let mut file = output(&self.out, ".safetensors")?;
+        let model = Model::open(&self.model, MAGI2)?;
+        engine::sample(&model, &plan, &self.input, &mut file)?;
+        publish(file, &self.out)
+    }
+}
+
+impl Generate {
+    fn bridge(&self, phase: &str, out: &Path) -> Result<Command> {
+        let backend = self
+            .backend
+            .clone()
+            .or_else(|| env::var_os("MAGI2_BACKEND").map(PathBuf::from))
+            .context("run via the media flake package or supply --backend")?;
+        let mut cmd = python_tool("bridge.py");
+        cmd.arg(phase)
+            .arg("--models")
+            .arg(&self.models)
+            .arg("--backend")
+            .arg(backend)
+            .arg("--out")
+            .arg(out);
+        Ok(cmd)
+    }
+
+    fn prepare(&self, plan: &Plan, input: &Path) -> Result<()> {
+        let mut cmd = self.bridge("prepare", input)?;
+        cmd.arg("--require-decoder")
+            .arg("--prompt-file")
+            .arg(&self.prompt_file)
+            .arg("--seed")
+            .arg(self.seed.to_string())
+            .arg("--width")
+            .arg(self.clip.width.to_string())
+            .arg("--height")
+            .arg(self.clip.height.to_string())
+            .arg("--frames")
+            .arg(plan.video_grid[0].to_string())
+            .arg("--audio-tokens")
+            .arg(plan.audio_tokens.to_string());
+        if let Some(image) = &self.image {
+            cmd.arg("--image").arg(image);
+        }
+        let status = cmd.status().context("starting the prompt encoder")?;
+        ensure!(status.success(), "prompt preparation failed ({status})");
+        Ok(())
+    }
+
+    pub fn run(self) -> Result<()> {
+        let plan = self.clip.plan()?;
+        let file = output(&self.out, ".mp4")?;
+        let model = Model::open(&self.models.join("MAGI-2-INT4-ConvRot"), MAGI2)?;
+        let tmp = tempfile::tempdir()?;
+        let input = tmp.path().join("conditions.safetensors");
+        let latents = tmp.path().join("latents.safetensors");
+        self.prepare(&plan, &input)?;
+        engine::sample(&model, &plan, &input, &mut fs::File::create_new(&latents)?)?;
+        drop(model);
+        let status = self
+            .bridge("decode", file.path())?
+            .arg("--fps")
+            .arg(plan.fps.to_string())
+            .arg("--input")
+            .arg(&latents)
+            .status()
+            .context("starting the audio and video decoders")?;
+        ensure!(status.success(), "decoding failed ({status})");
+        publish(file, &self.out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn querying_weights_only_reads_metadata_by_default() {
+        use clap::Parser;
+        let crate::Action::Weights(args) =
+            crate::Cli::parse_from(["magi2", "weights", "--models", "./models"]).command
+        else {
+            panic!()
+        };
+        let cmd = args.command(Path::new("/backend"));
+        assert!(cmd.get_args().any(|a| a == "--dry-run"));
+        assert!(!cmd.get_args().any(|a| a == "--i2v"));
+        let args = Weights {
+            download: true,
+            i2v: true,
+            ..args
+        };
+        let cmd = args.command(Path::new("/backend"));
+        assert!(!cmd.get_args().any(|a| a == "--dry-run"));
+        assert!(cmd.get_args().any(|a| a == "--i2v"));
+    }
+
+    #[test]
+    fn late_conflicts_preserve_the_other_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("out.mp4");
+        let mut temp = output(&out, ".mp4")?;
+        temp.write_all(b"new")?;
+        fs::write(&out, b"other")?;
+        assert!(publish(temp, &out).is_err());
+        assert_eq!(fs::read(out)?, b"other");
+        assert_eq!(dir.path().read_dir()?.count(), 1);
+        Ok(())
+    }
+}

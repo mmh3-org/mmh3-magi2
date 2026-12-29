@@ -1,0 +1,16 @@
+/target
+/result
+/result-*
+/.direnv
+/.venv
+/models
+/runs
+.magi2-*
+*.safetensors
+*.gguf
+*.pth
+*.pyt
+*.mp4
+*.mov
+__pycache__/
+.DS_Store

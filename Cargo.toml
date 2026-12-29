@@ -1,0 +1,29 @@
+[package]
+name = "magi2-metal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+publish = false
+description = "Stream SandAI MAGI-2 on Apple silicon"
+
+[features]
+default = ["metal"]
+metal = ["dep:mlx-rs"]
+
+[[bin]]
+name = "magi2"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bytemuck = "1.23"
+tempfile = "3"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlx-rs = { version = "0.34.0", features = ["metal-jit"], optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"

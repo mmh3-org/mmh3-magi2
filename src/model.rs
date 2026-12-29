@@ -1,0 +1,291 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::Path,
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use crate::shard::{Dtype, Shard};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Architecture {
+    pub layers: usize,
+    pub outer: usize,
+    pub hidden: usize,
+    pub text: usize,
+    pub query_heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub dense: usize,
+    pub heads: usize,
+    pub experts: usize,
+    pub top_k: usize,
+    pub expert_dim: usize,
+    pub expert_hidden: usize,
+}
+
+pub const MAGI2: Architecture = Architecture {
+    layers: 40,
+    outer: 2,
+    hidden: 6144,
+    text: 5120,
+    query_heads: 64,
+    kv_heads: 8,
+    head_dim: 128,
+    dense: 16384,
+    heads: 16,
+    experts: 256,
+    top_k: 8,
+    expert_dim: 512,
+    expert_hidden: 2048,
+};
+
+impl Architecture {
+    pub fn residual_width(self) -> usize {
+        4 * self.hidden
+    }
+
+    pub fn max_text_tokens(self, media_tokens: usize) -> Result<usize> {
+        let rows = i32::MAX as usize / self.residual_width();
+        ensure!(
+            media_tokens < rows,
+            "clip exceeds the supported residual tensor size, reduce the duration or resolution"
+        );
+        Ok((rows - media_tokens).min(16384))
+    }
+
+    pub fn routed(self, layer: usize) -> bool {
+        (self.outer..self.layers - self.outer).contains(&layer)
+    }
+
+    fn validate_adapters(self, shard: &Shard) -> Result<()> {
+        let width = self.residual_width();
+        for (name, channels) in [("video", 48), ("audio", 64), ("text", self.text)] {
+            let proj = format!("pre_adapter.{name}_embedder");
+            shard.expect(&format!("{proj}.weight"), Dtype::F32, &[width, channels])?;
+            shard.expect(&format!("{proj}.bias"), Dtype::F32, &[width])?;
+            if name != "text" {
+                shard.expect(
+                    &format!("post_adapter.final_linear_{name}.weight"),
+                    Dtype::F32,
+                    &[channels, width],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_layer(self, shard: &Shard, layer: usize) -> Result<()> {
+        let prefix = format!("block.layers.{layer}.");
+        let float =
+            |key: &str, shape: &[usize]| shard.expect(&format!("{prefix}{key}"), Dtype::F32, shape);
+        let matrix = |key: &str, shape: &[usize]| {
+            let path = format!("{prefix}{key}");
+            let meta = format!("{path}.comfy_quant");
+            let [len] = *shard.shape(&meta)? else {
+                anyhow::bail!("invalid metadata for {path}")
+            };
+            ensure!(len <= 4096, "metadata too large for {path}");
+            shard.expect(&meta, Dtype::U8, &[len])?;
+            let q: Quant = serde_json::from_slice(&shard.bytes(&meta, 0..len)?)
+                .with_context(|| format!("reading {meta}"))?;
+            let bank = if shape.len() == 3 {
+                Some(shape[0])
+            } else {
+                None
+            };
+            ensure!(
+                q.format == "convrot_w4a4"
+                    && q.convrot
+                    && q.convrot_groupsize == 256
+                    && q.quant_group_size == 64
+                    && q.num_experts == bank,
+                "expected MAGI-2 INT4 ConvRot at {path}"
+            );
+            let mut packed = shape.to_vec();
+            *packed.last_mut().unwrap() /= 2;
+            shard.expect(&format!("{path}.weight"), Dtype::I8, &packed)?;
+            shard.expect(
+                &format!("{path}.weight_scale"),
+                Dtype::F32,
+                &shape[..shape.len() - 1],
+            )
+        };
+        let routed = self.routed(layer);
+        let groups = if routed { 1 } else { 3 };
+        let h = self.hidden;
+        let q = self.query_heads;
+        let d = self.head_dim;
+        for name in ["mhc_attn", "mhc_mlp"] {
+            float(&format!("{name}.bias"), &[24])?;
+            float(
+                &format!("{name}.proj.weight"),
+                &[groups * 24, self.residual_width()],
+            )?;
+        }
+        float("attention.pre_norm.weight", &[groups * h])?;
+        float("attention.linear_g.weight", &[groups * q, h])?;
+        float("attention.sinks", &[q])?;
+        for k in ["attention.k_norm.weight", "attention.q_norm.weight"] {
+            float(k, &[groups * d])?;
+        }
+        matrix(
+            "attention.linear_qkv",
+            &[groups * (q + 2 * self.kv_heads) * d, h],
+        )?;
+        matrix("attention.linear_proj", &[groups * h, q * d])?;
+        float("mlp.pre_norm.weight", &[3 * h])?;
+        if routed {
+            let f = self.expert_hidden;
+            let n = self.expert_dim;
+            let total = self.heads * self.experts;
+            matrix("mlp.split_linear", &[self.heads * n, h])?;
+            matrix("mlp.merge_linear", &[h, self.heads * n])?;
+            float("mlp.moe_mlp.router.weight", &[total, n])?;
+            float("mlp.moe_mlp.router.expert_bias", &[total])?;
+            matrix("mlp.moe_mlp.W_gate_up", &[total, 2 * f, n])?;
+            matrix("mlp.moe_mlp.W_down", &[total, n, f])?;
+            for (name, m) in [("shared", 1), ("modality", 3)] {
+                matrix(&format!("mlp.{name}_gate_up_proj"), &[m * 2 * f, h])?;
+                matrix(&format!("mlp.{name}_down_proj"), &[m * h, f])?;
+            }
+        } else {
+            matrix("mlp.gate_up_proj", &[3 * 2 * self.dense, h])?;
+            matrix("mlp.down_proj", &[3 * h, self.dense])?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct Quant {
+    format: String,
+    convrot: bool,
+    convrot_groupsize: usize,
+    quant_group_size: usize,
+    num_experts: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct Index {
+    weight_map: BTreeMap<String, String>,
+}
+
+pub struct Model {
+    pub arch: Architecture,
+    pub adapters: Shard,
+    pub layers: Vec<Shard>,
+}
+
+#[derive(Serialize)]
+pub struct Report {
+    layers: usize,
+    routed_layers: usize,
+    heads: usize,
+    experts_per_head: usize,
+    active_per_head: usize,
+    shards: usize,
+    tensors: usize,
+    tensor_bytes: usize,
+}
+
+impl Model {
+    pub fn open(root: &Path, arch: Architecture) -> Result<Self> {
+        let path = root.join("model.safetensors.index.json");
+        let mut index =
+            fs::File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+        ensure!(
+            index.metadata()?.len() <= 4 * 1024 * 1024,
+            "index is too large"
+        );
+        let Index { weight_map } = serde_json::from_reader(&mut index)?;
+        let mut groups = vec![BTreeSet::new(); arch.layers + 1];
+        let mut seen = BTreeSet::new();
+        for (key, name) in &weight_map {
+            ensure!(
+                name.ends_with(".safetensors") && !name.contains(['/', '\\', '\0']),
+                "invalid shard filename {name:?}"
+            );
+            let slot = if key.starts_with("pre_adapter.") || key.starts_with("post_adapter.") {
+                0
+            } else {
+                let number = key
+                    .strip_prefix("block.layers.")
+                    .and_then(|rest| rest.split_once('.'))
+                    .context("unexpected weight key")?
+                    .0;
+                let layer = number.parse::<usize>()?;
+                ensure!(layer < arch.layers, "layer index out of range in {key}");
+                layer + 1
+            };
+            groups[slot].insert(key);
+        }
+        let mut shards = Vec::with_capacity(groups.len());
+        for (slot, keys) in groups.into_iter().enumerate() {
+            let key = keys
+                .first()
+                .with_context(|| format!("no weights for shard {slot}"))?;
+            let name = &weight_map[*key];
+            ensure!(
+                seen.insert(name) && keys.iter().all(|k| &weight_map[*k] == name),
+                "expected a separate shard for {key}"
+            );
+            let shard = Shard::open(&root.join(name))?;
+            ensure!(
+                shard.keys().eq(keys.into_iter()),
+                "index disagrees with {name}"
+            );
+            if slot == 0 {
+                arch.validate_adapters(&shard)?;
+            } else {
+                arch.validate_layer(&shard, slot - 1)?;
+            }
+            shards.push(shard);
+        }
+        let adapters = shards.remove(0);
+        Ok(Self {
+            arch,
+            adapters,
+            layers: shards,
+        })
+    }
+
+    pub fn report(&self) -> Report {
+        let shards = std::iter::once(&self.adapters).chain(&self.layers);
+        Report {
+            layers: self.layers.len(),
+            routed_layers: self.arch.layers - 2 * self.arch.outer,
+            heads: self.arch.heads,
+            experts_per_head: self.arch.experts,
+            active_per_head: self.arch.top_k,
+            shards: self.layers.len() + 1,
+            tensors: shards.clone().map(|s| s.keys().count()).sum(),
+            tensor_bytes: shards.map(|s| s.payload).sum(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refuses_index_traversal() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for filename in [
+            "../leak.safetensors",
+            "/etc/secret.safetensors",
+            r"..\oops.safetensors",
+            "bad.bin",
+        ] {
+            fs::write(
+                dir.path().join("model.safetensors.index.json"),
+                serde_json::to_vec(&serde_json::json!({"weight_map":{"pre_adapter.x":filename}}))?,
+            )?;
+            let error = Model::open(dir.path(), MAGI2).err().unwrap();
+            assert!(error.to_string().contains("invalid shard filename"));
+        }
+        Ok(())
+    }
+}
