@@ -1,64 +1,16 @@
-use std::ops::Range;
-
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use mlx_rs::{
     Array, Dtype,
     ops::{self, indexing::IndexOp},
 };
 
-use super::int4::{Rotation, Weights, swiglu};
+use super::{
+    int4::{Rotation, Weights, swiglu},
+    routes::dispatch,
+};
 use crate::model::Architecture;
 
 const MAX_ROUTES: usize = 8192;
-
-struct Group {
-    experts: Range<usize>,
-    tokens: Vec<u32>,
-    local: Vec<u32>,
-}
-
-struct Dispatch {
-    groups: Vec<Group>,
-    restore: Vec<u32>,
-}
-
-impl Dispatch {
-    fn new(ids: &[u32], count: usize, top_k: usize, batch: usize) -> Result<Self> {
-        let mut bins = vec![Vec::new(); count];
-        for (i, &id) in ids.iter().enumerate() {
-            ensure!((id as usize) < count, "invalid router index {id}");
-            bins[id as usize].push(i);
-        }
-        let mut restore = vec![0; ids.len()];
-        let mut groups = vec![];
-        let mut i = 0;
-        let mut sorted = 0;
-        while i < count {
-            if bins[i].is_empty() {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            let mut tokens = vec![];
-            let mut local = vec![];
-            while i < count && i - start < batch && !bins[i].is_empty() {
-                for &route in &bins[i] {
-                    restore[route] = sorted;
-                    sorted += 1;
-                    tokens.push((route / top_k) as u32);
-                    local.push((i - start) as u32);
-                }
-                i += 1;
-            }
-            groups.push(Group {
-                experts: start..i,
-                tokens,
-                local,
-            });
-        }
-        Ok(Self { groups, restore })
-    }
-}
 
 fn route(x: &Array, router: &Array, bias: &Array, k: i32) -> Result<(Array, Array)> {
     let raw = ops::sigmoid(x.as_type::<f32>()?.matmul(router.transpose()?)?)?;
@@ -84,10 +36,10 @@ impl Experts<'_> {
         let n = self.arch.experts;
         let dim = self.arch.expert_dim as i32;
         let (ids, probabilities) = route(x, router, bias, k as i32)?;
-        let dispatch = Dispatch::new(ids.try_as_slice::<u32>()?, n, k, self.batch)?;
+        let plan = dispatch(ids.try_as_slice::<u32>()?, n, k, self.batch)?;
         let rotated = self.rotation.apply(x)?;
         let mut chunks = Vec::new();
-        for group in dispatch.groups {
+        for group in plan.groups {
             let range = head * n + group.experts.start..head * n + group.experts.end;
             let incoming = self
                 .weights
@@ -105,12 +57,11 @@ impl Experts<'_> {
                 let pair = incoming.forward(&input, Some(&ids))?;
                 let hidden = self.rotation.apply(&swiglu(&pair)?)?;
                 let output = outgoing.forward(&hidden, Some(&ids))?.reshape(&[-1, dim])?;
-                // MLX is lazy. Finishing the tile here releases its weight banks before the next read.
                 output.eval()?;
                 chunks.push(output);
             }
         }
-        let restore = Array::from_slice(&dispatch.restore, &[x.shape()[0], k as i32]);
+        let restore = Array::from_slice(&plan.restore, &[x.shape()[0], k as i32]);
         let aligned = ops::concatenate(&chunks, 0)?.take_axis(restore, 0)?;
         let mixed = aligned
             .as_type::<f32>()?
@@ -149,32 +100,6 @@ impl Experts<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn batches_skip_cold_experts_and_restore_original_order() -> Result<()> {
-        let ids = [5, 3, 1, 0, 4, 3, 0, 5];
-        let d = Dispatch::new(&ids, 6, 2, 2)?;
-        let groups = d
-            .groups
-            .iter()
-            .map(|g| g.experts.clone())
-            .collect::<Vec<_>>();
-        assert_eq!(groups, [0..2, 3..5, 5..6]);
-        let actual: Vec<_> = d
-            .groups
-            .iter()
-            .flat_map(|g| {
-                g.local
-                    .iter()
-                    .zip(&g.tokens)
-                    .map(|(&e, &t)| (e + g.experts.start as u32, t))
-            })
-            .collect();
-        for (i, pos) in d.restore.iter().enumerate() {
-            assert_eq!(actual[*pos as usize], (ids[i], (i / 2) as u32));
-        }
-        assert!(Dispatch::new(&[7], 6, 1, 2).is_err());
-        Ok(())
-    }
 
     #[test]
     #[ignore = "uses the local Metal device"]

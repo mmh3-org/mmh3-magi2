@@ -64,6 +64,9 @@
       packages = {
         magi2 = cli { };
         rust-toolchain = rustToolchain;
+        verify-routes = pkgs.callPackage ./verify-routes.nix {
+          rust-bin = inputs.rust-overlay.lib.mkRustBin { } pkgs;
+        };
         default = cli media.env;
       };
       checks.clippy = craneLib.cargoClippy (

@@ -77,6 +77,18 @@ For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-Con
 
 `T` is the first element of `video_grid` in the plan and `A` is `audio_tokens`. The [bridge](tools/bridge.py) can prepare or decode files independently in the media shell.
 
+## Verify expert routing
+
+```sh
+nix build .#verify-routes --no-link
+```
+
+The optional Nix target checks [the Rust dispatcher](src/engine/routes.rs) with Verus. The ordinary Rust build omits the proofs. No weights or GPU are needed for this check.
+
+Each router choice has a distinct position, even if several choices belong to the same token. The dispatcher groups the choices by expert. [The round-trip theorem](src/engine/routes/round_trip.rs) proves that every packed row is used once and maps back to the original token and expert. Given the same choices, changing the batch size preserves the entire restore index. For example, a router that chooses experts `[2, 0, 1, 2]` packs the four rows in order `[1, 2, 0, 3]`. The index `[2, 0, 1, 3]` recovers the original order, including both choices of expert 2.
+
+The proof covers the CPU index calculation for positive batch sizes and top-k values with valid expert IDs and 32-bit row indices. It assumes allocations succeed. The GPU must preserve row order when it processes and concatenates the groups. Kernel precision, numerical agreement between different batch sizes and video quality still require separate measurements.
+
 ## Develop
 
 ```sh

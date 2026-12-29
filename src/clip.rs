@@ -16,7 +16,7 @@ pub struct Request {
     pub fps: f64,
     #[arg(long, default_value_t = 16)]
     pub steps: u16,
-    /// Maximum number of experts resident in a single dispatch.
+    /// Maximum number of adjacent experts per Metal batch.
     #[arg(long, default_value_t = 16)]
     pub experts_per_batch: usize,
 }

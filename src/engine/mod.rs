@@ -1,6 +1,7 @@
 pub(crate) mod int4;
 mod layer;
 mod moe;
+mod routes;
 
 use std::{io::Write, ops::Range, path::Path, time::Instant};
 
