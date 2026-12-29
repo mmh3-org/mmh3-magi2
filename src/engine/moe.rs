@@ -38,29 +38,54 @@ impl Experts<'_> {
         let (ids, probabilities) = route(x, router, bias, k as i32)?;
         let plan = dispatch(ids.try_as_slice::<u32>()?, n, k, self.batch)?;
         let rotated = self.rotation.apply(x)?;
-        let mut chunks = Vec::new();
-        for group in plan.groups {
-            let range = head * n + group.experts.start..head * n + group.experts.end;
-            let incoming = self
-                .weights
-                .matrix("mlp.moe_mlp.W_gate_up", range.clone())?;
-            let outgoing = self.weights.matrix("mlp.moe_mlp.W_down", range)?;
-            for (tokens, expert) in group
-                .tokens
-                .chunks(MAX_ROUTES)
-                .zip(group.local.chunks(MAX_ROUTES))
-            {
-                let shape = [tokens.len() as i32];
-                let rows = Array::from_slice(tokens, &shape);
-                let ids = Array::from_slice(expert, &shape);
-                let input = rotated.take_axis(rows, 0)?.expand_dims(1)?;
-                let pair = incoming.forward(&input, Some(&ids))?;
-                let hidden = self.rotation.apply(&swiglu(&pair)?)?;
-                let output = outgoing.forward(&hidden, Some(&ids))?.reshape(&[-1, dim])?;
-                output.eval()?;
-                chunks.push(output);
+        let mut chunks: Vec<Array> = Vec::new();
+        let weights = self.weights;
+        let groups = &plan.groups;
+        let read = |experts: std::ops::Range<usize>| -> Result<_> {
+            let range = head * n + experts.start..head * n + experts.end;
+            let up = weights.read_matrix("mlp.moe_mlp.W_gate_up", range.clone())?;
+            let down = weights.read_matrix("mlp.moe_mlp.W_down", range)?;
+            Ok((up, down))
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            // Keep MLX on the calling thread. Drop the receiver before joining the
+            // reader so an inference error cannot leave it blocked on a full queue.
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                for group in groups {
+                    let bank = read(group.experts.clone());
+                    let failed = bank.is_err();
+                    if send.send(bank).is_err() || failed {
+                        break;
+                    }
+                }
+            })?;
+            for group in groups {
+                let (up, down) = receive.recv()??;
+                let incoming = up.upload()?;
+                let outgoing = down.upload()?;
+                for (tokens, expert) in group
+                    .tokens
+                    .chunks(MAX_ROUTES)
+                    .zip(group.local.chunks(MAX_ROUTES))
+                {
+                    let shape = [tokens.len() as i32];
+                    let rows = Array::from_slice(tokens, &shape);
+                    let ids = Array::from_slice(expert, &shape);
+                    let input = rotated.take_axis(rows, 0)?.expand_dims(1)?;
+                    let pair = incoming.forward(&input, Some(&ids))?;
+                    let hidden = self.rotation.apply(&swiglu(&pair)?)?;
+                    let output = outgoing.forward(&hidden, Some(&ids))?.reshape(&[-1, dim])?;
+                    // A short final tile rarely covers the next SSD read, so keep two tiles queued.
+                    mlx_rs::transforms::async_eval([&output])?;
+                    if chunks.len() >= 2 {
+                        chunks[chunks.len() - 2].eval()?;
+                    }
+                    chunks.push(output);
+                }
             }
-        }
+            Ok(())
+        })?;
         let restore = Array::from_slice(&plan.restore, &[x.shape()[0], k as i32]);
         let aligned = ops::concatenate(&chunks, 0)?.take_axis(restore, 0)?;
         let mixed = aligned

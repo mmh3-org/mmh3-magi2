@@ -22,13 +22,17 @@ impl Weights<'_> {
     }
 
     pub fn matrix(&self, key: &str, range: Range<usize>) -> Result<Int4> {
+        self.read_matrix(key, range)?.upload()
+    }
+
+    pub(super) fn read_matrix(&self, key: &str, range: Range<usize>) -> Result<Packed> {
         let name = format!("{}{key}.weight", self.prefix);
         let shape = self.shard.shape(&name)?;
         let mut dims = dims(shape);
         dims[0] = range.len() as i32;
         let words = self.shard.words(&name, range.clone())?;
         let scales = self.shard.floats(&format!("{name}_scale"), range)?;
-        Int4::new(words, &scales, dims)
+        Packed::new(words, scales, dims)
     }
 
     pub fn project(&self, key: &str, x: &Array, rotation: &Rotation) -> Result<Array> {
@@ -77,8 +81,14 @@ pub struct Int4 {
     bias: Array,
 }
 
-impl Int4 {
-    fn new(mut words: Vec<u32>, scales: &[f32], mut shape: Vec<i32>) -> Result<Self> {
+pub(super) struct Packed {
+    words: Vec<u32>,
+    scales: Vec<f32>,
+    shape: Vec<i32>,
+}
+
+impl Packed {
+    fn new(mut words: Vec<u32>, scales: Vec<f32>, shape: Vec<i32>) -> Result<Self> {
         let last = shape.len() - 1;
         ensure!(
             shape[last] % 32 == 0,
@@ -88,19 +98,35 @@ impl Int4 {
         for word in &mut words {
             *word ^= 0x8888_8888;
         }
+        Ok(Self {
+            words,
+            scales,
+            shape,
+        })
+    }
+
+    pub(super) fn upload(self) -> Result<Int4> {
+        let Self {
+            words,
+            scales,
+            mut shape,
+        } = self;
+        let last = shape.len() - 1;
         shape[last] /= 4;
         let codes = Array::from_slice(&words, &shape);
         shape[last] /= 8;
-        let row = Array::from_slice(scales, &shape[..last]).expand_dims(-1)?;
+        let row = Array::from_slice(&scales, &shape[..last]).expand_dims(-1)?;
         let scale = ops::broadcast_to(&row, &shape)?
             .as_dtype(Dtype::Bfloat16)?
             .contiguous()?;
         let bias = scale
             .multiply(Array::from_f32(-8.))?
             .as_dtype(Dtype::Bfloat16)?;
-        Ok(Self { codes, scale, bias })
+        Ok(Int4 { codes, scale, bias })
     }
+}
 
+impl Int4 {
     pub fn forward(&self, x: &Array, indices: Option<&Array>) -> Result<Array> {
         let out = match indices {
             None => ops::quantized_matmul(
@@ -173,7 +199,8 @@ mod tests {
                 .try_as_slice::<f32>()?,
             x.as_type::<f32>()?.try_as_slice::<f32>()?
         );
-        let w = Int4::new(vec![0x7878_7878; 256 * 32], &[0.25; 256], vec![256, 128])?;
+        let w =
+            Packed::new(vec![0x7878_7878; 256 * 32], vec![0.25; 256], vec![256, 128])?.upload()?;
         let y = w.forward(&x, None)?.as_type::<f32>()?;
         assert!(y.try_as_slice::<f32>()?.iter().all(|v| *v == -32.));
         let mut other = vec![0f32; 256];
