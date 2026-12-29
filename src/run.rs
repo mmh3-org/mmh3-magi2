@@ -84,6 +84,15 @@ pub struct Sample {
     out: PathBuf,
 }
 
+fn tile_size(value: &str) -> Result<u32> {
+    let pixels = value.parse::<u32>()?;
+    ensure!(
+        pixels == 0 || (pixels >= 32 && pixels.is_multiple_of(16)),
+        "use zero or a multiple of 16 at least 32 pixels wide"
+    );
+    Ok(pixels)
+}
+
 #[derive(Args)]
 pub struct Generate {
     #[command(flatten)]
@@ -99,6 +108,9 @@ pub struct Generate {
     image: Option<PathBuf>,
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// Video decoder tile width in pixels. Use 128 to reduce memory or 0 for full frames.
+    #[arg(long, default_value = "512", value_parser = tile_size)]
+    tile_size: u32,
     /// New MP4 file with synchronised audio.
     #[arg(long)]
     out: PathBuf,
@@ -192,6 +204,8 @@ impl Generate {
             .bridge("decode", file.path())?
             .arg("--fps")
             .arg(plan.fps.to_string())
+            .arg("--tile-size")
+            .arg(self.tile_size.to_string())
             .arg("--input")
             .arg(&latents)
             .status()
@@ -225,6 +239,38 @@ mod tests {
         let cmd = args.command(Path::new("/backend"));
         assert!(!cmd.get_args().any(|a| a == "--dry-run"));
         assert!(cmd.get_args().any(|a| a == "--i2v"));
+    }
+
+    #[test]
+    fn decoder_tiles_are_validated_before_sampling() {
+        use clap::Parser;
+        let args = [
+            "magi2",
+            "generate",
+            "--models",
+            "models",
+            "--prompt-file",
+            "input",
+            "--out",
+            "clip.mp4",
+        ];
+        let crate::Action::Generate(cmd) = crate::Cli::parse_from(args).command else {
+            panic!()
+        };
+        assert_eq!(cmd.tile_size, 512);
+        for value in ["0", "32", "128", "192", "512"] {
+            let crate::Action::Generate(cmd) =
+                crate::Cli::parse_from(args.into_iter().chain(["--tile-size", value])).command
+            else {
+                panic!()
+            };
+            assert_eq!(cmd.tile_size, value.parse::<u32>().unwrap());
+        }
+        for value in ["-16", "16", "31", "129"] {
+            assert!(
+                crate::Cli::try_parse_from(args.into_iter().chain(["--tile-size", value])).is_err()
+            );
+        }
     }
 
     #[test]

@@ -53,6 +53,8 @@ nix run . -- generate --models "$models" --prompt-file prompt.txt \
 
 Add `--image frame.png` for first-frame conditioning. Use a PNG or JPEG. The output directory must exist. The CLI refuses to overwrite an output and publishes the MP4 only after decoding succeeds.
 
+Use `--tile-size 128` to reduce decoder memory. The default is 512 pixels. The decoder accepts zero for full frames or multiples of 16 starting at 32. In a test on the same 41-frame latents at 896 × 512, peak decoder footprint fell from 43.54 GiB to 6.65 GiB at 128 pixels. Smaller tiles changed the RGB values slightly and left the decoded audio unchanged. These figures cover only the decoder process on a 128 GiB Mac.
+
 Dimensions must be multiples of 16, at least 32 pixels per side, with at most 1280 × 720 pixels in total. The sample duration rounds up to the codec grid. Five seconds at 12.5 fps gives 65 frames, or 5.2 seconds. At 25 fps the decoder repeats the last frame once. Long or large clips also need room for the residual streams and attention tensors. Use `plan` to inspect the geometry before running.
 
 `residual_bytes_without_text` is the size of one BF16 tensor holding all four residual streams for video and audio. Text, working buffers and the encoders require additional memory. `max_text_tokens` reports the remaining token budget for the selected clip, capped at 16,384.

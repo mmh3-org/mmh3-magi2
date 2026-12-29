@@ -188,7 +188,7 @@ def generate(root, exe, image, fps, frames):
         "--steps", "1", "--out", out,
     ]  # fmt: skip
     if image:
-        cmd.extend(["--image", root / "first.ppm"])
+        cmd.extend(["--image", root / "first.ppm", "--tile-size", "128"])
     subprocess.run(cmd, check=True)
     ffmpeg = [ffmpeg_executable(), "-loglevel", "error", "-i", out]
     video = subprocess.check_output(
