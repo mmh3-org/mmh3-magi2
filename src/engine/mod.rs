@@ -21,6 +21,16 @@ use layer::{Layer, Sequence};
 
 const BLOCK_ROWS: i32 = 2048;
 
+type Kernel =
+    std::cell::RefCell<Box<dyn FnMut(&[Array]) -> Result<Array, mlx_rs::error::Exception>>>;
+
+fn pointwise(f: fn(&[Array]) -> Result<Array, mlx_rs::error::Exception>) -> Kernel {
+    // Only the tile lengths change. Reuse MLX's compiled graph across full and partial tiles.
+    let graph = move |inputs: &[Array]| f(inputs).map(|y| vec![y]);
+    let mut run = mlx_rs::transforms::compile::compile(graph, true);
+    std::cell::RefCell::new(Box::new(move |inputs| Ok(run(inputs)?.remove(0))))
+}
+
 fn row_blocks(count: i32, f: impl Fn(Range<i32>) -> Result<Array>) -> Result<Array> {
     let mut blocks = Vec::new();
     for start in (0..count).step_by(BLOCK_ROWS as usize) {
@@ -230,7 +240,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
 
 pub fn sample(model: &Model, plan: &Plan, input: &Path, out: &mut impl Write) -> Result<()> {
     let mut state = State::read(input, plan, model)?;
-    let previous = memory::set_cache_limit(512 * 1024 * 1024)?;
+    let previous = memory::set_cache_limit(4 * 1024 * 1024 * 1024)?;
     let result = denoise(model, plan, &mut state).and_then(|()| state.write(plan, out));
     drop(state);
     memory::clear_cache()?;

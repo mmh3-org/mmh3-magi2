@@ -11,6 +11,45 @@ use super::{
 };
 use crate::{clip::Plan, model::Architecture};
 
+thread_local! {
+    static MIX: super::Kernel = super::pointwise(weighted_sum);
+}
+
+fn weighted_sum(factors: &[Array]) -> Result<Array, mlx_rs::error::Exception> {
+    let product = |i: usize| {
+        factors[2 * i]
+            .as_type::<f32>()?
+            .multiply(factors[2 * i + 1].as_type::<f32>()?)
+    };
+    let mut sum = product(0)?;
+    for i in 1..factors.len() / 2 {
+        sum = sum.add(product(i)?)?;
+    }
+    sum.as_dtype(Dtype::Bfloat16)
+}
+
+fn merge_streams(x: &Array, pre: &Array) -> Result<Array> {
+    let mut factors = Vec::with_capacity(8);
+    for i in 0..4 {
+        factors.push(x.index((.., i, ..)));
+        factors.push(pre.index((.., i..i + 1)));
+    }
+    Ok(MIX.with_borrow_mut(|f| f(&factors))?)
+}
+
+fn update_streams(x: &Array, matrix: &Array, branch: &Array, post: &Array) -> Result<Array> {
+    // Each output stream receives the same four input streams, then the gated branch.
+    // Keep the singleton axes so the fused kernel can broadcast without a full FP32 copy.
+    let mut factors = Vec::with_capacity(10);
+    for i in 0..4 {
+        factors.push(x.index((.., i..i + 1, ..)));
+        factors.push(matrix.index((.., .., i..i + 1)));
+    }
+    factors.push(branch.expand_dims(1)?);
+    factors.push(post.expand_dims(-1)?);
+    Ok(MIX.with_borrow_mut(|f| f(&factors))?)
+}
+
 pub struct Sequence {
     pub sizes: [i32; 3],
     sine: Array,
@@ -240,37 +279,22 @@ impl Layer<'_> {
                 matrix = matrix.divide(matrix.sum_axis(axis, true)?.add(&eps)?)?;
             }
         }
-        let matrix = matrix.as_dtype(Dtype::Bfloat16)?.as_type::<f32>()?;
-        let pre = pre.as_type::<f32>()?.expand_dims(-1)?;
+        let matrix = matrix.as_dtype(Dtype::Bfloat16)?;
         let count = input.shape()[0];
         let rows = row_blocks(count, |range| {
-            Ok(stream
-                .index(range.clone())
-                .as_type::<f32>()?
-                .multiply(pre.index(range))?
-                .sum_axis(1, false)?
-                .as_dtype(Dtype::Bfloat16)?)
+            merge_streams(&stream.index(range.clone()), &pre.index(range))
         })?;
         let branch = f(&rows)?;
         branch.eval()?;
         drop(rows);
         row_blocks(count, |range| {
-            let spread = post
-                .index(range.clone())
-                .as_type::<f32>()?
-                .expand_dims(-1)?
-                .multiply(
-                    branch
-                        .index(range.clone())
-                        .as_type::<f32>()?
-                        .expand_dims(1)?,
-                )?;
-            Ok(matrix
-                .index(range.clone())
-                .matmul(stream.index(range).as_type::<f32>()?)?
-                .add(spread)?
-                .reshape(&[-1, input.shape()[1]])?
-                .as_dtype(Dtype::Bfloat16)?)
+            let out = update_streams(
+                &stream.index(range.clone()),
+                &matrix.index(range.clone()),
+                &branch.index(range.clone()),
+                &post.index(range),
+            )?;
+            Ok(out.reshape(&[-1, input.shape()[1]])?)
         })
     }
 
@@ -285,6 +309,47 @@ impl Layer<'_> {
 mod tests {
     use super::*;
     use crate::engine::BLOCK_ROWS;
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn fused_streams_match_the_reduction_and_batched_product() -> Result<()> {
+        let sample = |shape: &[i32], offset: i32| {
+            let data: Vec<_> = (0..shape.iter().product::<i32>())
+                .map(|idx| (((idx * 53 + offset) % 101) - 50) as f32 / 31.)
+                .collect();
+            Array::from_slice(&data, shape).as_dtype(Dtype::Bfloat16)
+        };
+        for rows in [9, 1, 37] {
+            let x = sample(&[rows, 4, 256], 13)?;
+            let pre = sample(&[rows, 4], 21)?;
+            let post = sample(&[rows, 4], 45)?;
+            let matrix = sample(&[rows, 4, 4], 7)?;
+            let branch = sample(&[rows, 256], 67)?;
+            let xf = x.as_type::<f32>()?;
+            let merged = xf
+                .multiply(pre.as_type::<f32>()?.expand_dims(-1)?)?
+                .sum_axis(1, false)?
+                .as_dtype(Dtype::Bfloat16)?;
+            let spread = post
+                .as_type::<f32>()?
+                .expand_dims(-1)?
+                .multiply(branch.as_type::<f32>()?.expand_dims(1)?)?;
+            let out = matrix
+                .as_type::<f32>()?
+                .matmul(&xf)?
+                .add(spread)?
+                .as_dtype(Dtype::Bfloat16)?;
+            for (expected, actual) in [
+                (merged, merge_streams(&x, &pre)?),
+                (out, update_streams(&x, &matrix, &branch, &post)?),
+            ] {
+                assert_eq!(expected.shape(), actual.shape());
+                assert_eq!(actual.dtype(), Dtype::Bfloat16);
+                assert!(actual.eq(expected)?.all(false)?.item_exact::<bool>());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "uses the local Metal device"]

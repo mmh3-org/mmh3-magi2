@@ -3,6 +3,7 @@ use std::ops::Range;
 use anyhow::{Result, ensure};
 use mlx_rs::{
     Array, Dtype,
+    error::Exception,
     ops::{self, GatherQmmOptions, QuantizedMatmulOptions, indexing::IndexOp},
 };
 
@@ -160,27 +161,70 @@ impl Int4 {
     }
 }
 
-pub fn swiglu(pair: &Array) -> Result<Array> {
-    let width = *pair.shape().last().unwrap() / 2;
-    let x = pair.reshape(&[-1, 2 * width])?.as_type::<f32>()?;
+thread_local! {
+    static SWIGLU: super::Kernel = super::pointwise(activate);
+}
+
+fn activate(pair: &[Array]) -> Result<Array, Exception> {
+    let (gate, linear) = (&pair[0], &pair[1]);
     let upper = Array::from_f32(7.);
-    let gate = ops::minimum(x.index((.., ..width)), &upper)?;
+    let gate = ops::minimum(gate.as_type::<f32>()?, &upper)?;
     let linear = ops::minimum(
-        ops::maximum(x.index((.., width..)), Array::from_f32(-7.))?,
+        ops::maximum(linear.as_type::<f32>()?, Array::from_f32(-7.))?,
         &upper,
     )?;
     let sigmoid = ops::sigmoid(gate.multiply(Array::from_f32(1.702))?)?;
-    let y = gate
-        .multiply(sigmoid)?
-        .multiply(linear.add(Array::from_f32(1.))?)?;
+    gate.multiply(sigmoid)?
+        .multiply(linear.add(Array::from_f32(1.))?)?
+        .as_dtype(Dtype::Bfloat16)
+}
+
+pub fn swiglu(pair: &Array) -> Result<Array> {
     let mut shape = pair.shape().to_vec();
-    *shape.last_mut().unwrap() = width;
-    Ok(y.reshape(&shape)?.as_dtype(Dtype::Bfloat16)?)
+    let last = shape.last_mut().unwrap();
+    let x = pair.reshape(&[-1, *last])?;
+    *last /= 2;
+    let gate = x.index((.., ..*last));
+    let linear = x.index((.., *last..));
+    let y = SWIGLU.with_borrow_mut(|f| f(&[gate, linear]))?;
+    Ok(y.reshape(&shape)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn fused_activation_preserves_both_halves_across_tile_shapes() -> Result<()> {
+        for shape in [
+            vec![7, 1, 4096],
+            vec![2, 32768],
+            vec![1, 1, 512],
+            vec![31, 1024],
+        ] {
+            let data: Vec<f32> = (0..shape.iter().product::<i32>())
+                .map(|i| ((i * 101 % 8191) - 4095) as f32 / 256.)
+                .collect();
+            let x = Array::from_slice(&data, &shape).as_dtype(Dtype::Bfloat16)?;
+            let width = *shape.last().unwrap() / 2;
+            let full = x.reshape(&[-1, 2 * width])?.as_type::<f32>()?;
+            let expected = activate(&[full.index((.., ..width)), full.index((.., width..))])?;
+            let actual = swiglu(&x)?;
+            assert_eq!(actual.dtype(), Dtype::Bfloat16);
+            assert_eq!(actual.shape().last(), Some(&width));
+            assert_eq!(
+                &actual.shape()[..shape.len() - 1],
+                &shape[..shape.len() - 1]
+            );
+            assert_eq!(
+                expected.as_type::<f32>()?.try_as_slice::<f32>()?,
+                actual.as_type::<f32>()?.try_as_slice::<f32>()?
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "uses the local Metal device"]
     fn signed_nibbles_and_hadamard_match_scalar_values() -> Result<()> {
