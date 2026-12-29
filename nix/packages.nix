@@ -7,7 +7,7 @@
       metal = import ./metal.nix { inherit pkgs inputs; };
       media = import ./media.nix { inherit pkgs; };
       common = {
-        pname = "magi2-metal";
+        pname = "mmh3-magi2";
         version = (builtins.fromTOML (builtins.readFile ../Cargo.toml)).package.version;
         src = craneLib.cleanCargoSource ./..;
         nativeBuildInputs = [

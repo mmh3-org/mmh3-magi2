@@ -1,4 +1,4 @@
-# magi2-metal
+# mmh3-magi2
 
 An experimental Rust harness for [Sand AI MAGI-2](https://github.com/SandAI-org/MAGI-2) on Apple silicon. It streams the [full INT4 ConvRot checkpoint](https://huggingface.co/mesmertech/MAGI-2-INT4-ConvRot/tree/8896fed3ef8ee20b12bc317a4283e4247e6931da) from local storage and samples video and audio together on Metal.
 
