@@ -1,9 +1,22 @@
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
 use std::{
     collections::BTreeMap, fs::File, io::Read, ops::Range, os::unix::fs::FileExt, path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn set_nocache(file: &File) {
+    const F_NOCACHE: i32 = 48;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // Best-effort advisory hint (matching Blood/mmh3) so 232 GB/step streaming does not thrash UBC.
+    let _ = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1) };
+}
 
 const HEADER_LIMIT: usize = 2 * 1024 * 1024;
 
@@ -55,6 +68,13 @@ impl Shard {
     pub fn open(path: &Path) -> Result<Self> {
         Self::parse(File::open(path).with_context(|| format!("opening {}", path.display()))?)
             .with_context(|| format!("reading {}", path.display()))
+    }
+
+    pub fn open_nocache(path: &Path) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        #[cfg(target_os = "macos")]
+        set_nocache(&file);
+        Self::parse(file).with_context(|| format!("reading {}", path.display()))
     }
 
     fn parse(mut file: File) -> Result<Self> {
@@ -127,7 +147,12 @@ impl Shard {
         Ok(())
     }
 
-    fn read_rows<T: bytemuck::Pod>(&self, name: &str, range: Range<usize>) -> Result<Vec<T>> {
+    fn read_rows_into<T: bytemuck::Pod>(
+        &self,
+        name: &str,
+        range: Range<usize>,
+        dst: &mut Vec<T>,
+    ) -> Result<()> {
         let e = self.entry(name)?;
         let count = e.shape[0];
         ensure!(
@@ -138,13 +163,24 @@ impl Shard {
         let offset = e.data_offsets[0] + stride * range.start;
         let size = size_of::<T>();
         ensure!(stride.is_multiple_of(size), "misaligned rows in {name}");
-        let mut data = vec![T::zeroed(); (stride / size) * range.len()];
+        let needed = (stride / size) * range.len();
+        if dst.len() < needed {
+            dst.resize(needed, T::zeroed());
+        } else {
+            dst.truncate(needed);
+        }
         self.file
             .read_exact_at(
-                bytemuck::cast_slice_mut(&mut data),
+                bytemuck::cast_slice_mut(&mut dst[..needed]),
                 self.base + offset as u64,
             )
             .with_context(|| format!("reading {name} rows {range:?}"))?;
+        Ok(())
+    }
+
+    fn read_rows<T: bytemuck::Pod>(&self, name: &str, range: Range<usize>) -> Result<Vec<T>> {
+        let mut data = Vec::new();
+        self.read_rows_into(name, range, &mut data)?;
         Ok(data)
     }
 
@@ -161,21 +197,108 @@ impl Shard {
         self.read_rows(name, range)
     }
 
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub fn read_words_into(
+        &self,
+        name: &str,
+        range: Range<usize>,
+        dst: &mut Vec<u32>,
+    ) -> Result<()> {
+        ensure!(
+            self.entry(name)?.dtype == Dtype::I8,
+            "expected packed nibbles in {name}"
+        );
+        self.read_rows_into(name, range, dst)
+    }
+
     #[cfg(any(
         test,
         all(feature = "metal", target_os = "macos", target_arch = "aarch64")
     ))]
     pub fn floats(&self, name: &str, range: Range<usize>) -> Result<Vec<f32>> {
+        let mut floats = Vec::new();
+        self.read_floats_into(name, range, &mut floats)?;
+        Ok(floats)
+    }
+
+    #[cfg(any(
+        test,
+        all(feature = "metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    pub fn read_floats_into(
+        &self,
+        name: &str,
+        range: Range<usize>,
+        dst: &mut Vec<f32>,
+    ) -> Result<()> {
         ensure!(
             self.entry(name)?.dtype == Dtype::F32,
             "expected F32 in {name}"
         );
-        let floats = self.read_rows::<f32>(name, range)?;
+        self.read_rows_into::<f32>(name, range, dst)?;
         ensure!(
-            floats.iter().all(|x| x.is_finite()),
+            dst.iter().all(|x| x.is_finite()),
             "non-finite value in {name}"
         );
-        Ok(floats)
+        Ok(())
+    }
+
+    /// Zero-copy `pread` of packed INT4 bytes directly into a caller-owned slice (e.g. a shared `MTLBuffer`).
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub fn read_words_exact_into_bytes(
+        &self,
+        name: &str,
+        range: Range<usize>,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let e = self.entry(name)?;
+        ensure!(e.dtype == Dtype::I8, "expected packed nibbles in {name}");
+        let count = e.shape[0];
+        ensure!(
+            range.start < range.end && range.end <= count,
+            "invalid slice {range:?} of {name} ({count})"
+        );
+        let stride = e.bytes()? / count;
+        let offset = e.data_offsets[0] + stride * range.start;
+        let needed = stride * range.len();
+        ensure!(
+            needed <= dst.len(),
+            "destination buffer {} smaller than {needed} for {name}",
+            dst.len()
+        );
+        self.file
+            .read_exact_at(&mut dst[..needed], self.base + offset as u64)
+            .with_context(|| format!("reading {name} rows {range:?}"))?;
+        Ok(needed)
+    }
+
+    /// Zero-copy `pread` of F32 scale rows directly into a caller-owned slice (e.g. a shared `MTLBuffer`).
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    pub fn read_floats_exact_into_bytes(
+        &self,
+        name: &str,
+        range: Range<usize>,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let e = self.entry(name)?;
+        ensure!(e.dtype == Dtype::F32, "expected F32 in {name}");
+        let count = e.shape[0];
+        ensure!(
+            range.start < range.end && range.end <= count,
+            "invalid slice {range:?} of {name} ({count})"
+        );
+        let stride = e.bytes()? / count;
+        let offset = e.data_offsets[0] + stride * range.start;
+        let needed = stride * range.len();
+        ensure!(
+            needed <= dst.len(),
+            "destination buffer {} smaller than {needed} for {name}",
+            dst.len()
+        );
+        self.file
+            .read_exact_at(&mut dst[..needed], self.base + offset as u64)
+            .with_context(|| format!("reading {name} rows {range:?}"))?;
+        Ok(needed)
     }
 }
 

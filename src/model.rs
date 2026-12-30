@@ -232,7 +232,11 @@ impl Model {
                 seen.insert(name) && keys.iter().all(|k| &weight_map[*k] == name),
                 "expected a separate shard for {key}"
             );
-            let shard = Shard::open(&root.join(name))?;
+            let shard = if slot > 0 && arch.routed(slot - 1) {
+                Shard::open_nocache(&root.join(name))?
+            } else {
+                Shard::open(&root.join(name))?
+            };
             ensure!(
                 shard.keys().eq(keys.into_iter()),
                 "index disagrees with {name}"

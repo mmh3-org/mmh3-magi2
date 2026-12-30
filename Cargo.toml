@@ -26,5 +26,5 @@ tempfile = "3"
 mlx-rs = { version = "0.34.0", features = ["metal-jit"], optional = true }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_keep_ghost)"] }

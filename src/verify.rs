@@ -6,10 +6,7 @@ use serde::Serialize;
 
 use crate::{
     clip::Request,
-    engine::{
-        self,
-        int4::{self, Rotation, Weights},
-    },
+    engine::{self, int4::Weights},
     model::{Architecture, Model},
     run::python_tool,
     shard::Shard,
@@ -70,20 +67,22 @@ fn check_expert(shard: &Shard) -> Result<f64> {
         shard,
         prefix: String::new(),
     };
-    let rot = Rotation::new()?;
-    let x = weights
-        .float("input")?
-        .as_dtype(Dtype::Bfloat16)?
-        .expand_dims(1)?;
-    let ids = Array::from_slice(&[0u32; 17], &[17]);
-    let up = weights
-        .matrix("W_gate_up", 0..1)?
-        .forward(&rot.apply(&x)?, Some(&ids))?;
-    let y = weights
-        .matrix("W_down", 0..1)?
-        .forward(&rot.apply(&int4::swiglu(&up)?)?, Some(&ids))?
-        .as_type::<f32>()?
-        .contiguous()?;
+    let x = weights.float("input")?.as_dtype(Dtype::Bfloat16)?;
+    let up = weights.raw_matrix("W_gate_up", 0..1)?;
+    let down = weights.raw_matrix("W_down", 0..1)?;
+    let local = vec![0u32; 17];
+    let verified = engine::tiles::plan_tiles(&local, 1, 64);
+    let tile_words = engine::tiles::pack_tile_words(&verified);
+    let tiles = Array::from_slice(&tile_words, &[verified.len() as i32, 3]);
+    let (x_i8, x_sc) = engine::kernels::fused_convrot_blk256_i8(&x)?;
+    let act = engine::kernels::mpp_w4a8_blk_moe_gate_up_swiglu(
+        &x_i8, &x_sc, &up.codes, &up.scales, &tiles,
+    )?;
+    let (h_i8, h_sc) = engine::kernels::fused_convrot_blk256_i8(&act)?;
+    let y =
+        engine::kernels::mpp_w4a8_blk_moe_down(&h_i8, &h_sc, &down.codes, &down.scales, &tiles)?
+            .as_type::<f32>()?
+            .contiguous()?;
     let expected = shard.floats("expected", 0..17)?;
     compare(
         "expert",
@@ -113,21 +112,27 @@ pub fn run(expert_shard: Option<&Path>, pipeline: bool) -> Result<Report> {
         .transpose()?;
     let mut errors = BTreeMap::new();
     let model = Model::open(root, SMALL)?;
-    let mut plan = Request {
+    let mut request = Request {
         width: 64,
         height: 64,
         seconds: 0.4,
         fps: 12.5,
         steps: 2,
+        fast: false,
         experts_per_batch: 3,
-    }
-    .plan()?;
+        ram_cache_layers: 0,
+        step_cache: 0.0,
+    };
     for mode in ["text", "image"] {
         let input = root.join(format!("{mode}-input.safetensors"));
         let initial = Shard::open(&input)?;
-        let expected = Shard::open(&root.join(format!("{mode}-reference.safetensors")))?;
-        for batch in [1, 3, 8] {
-            plan.experts_per_batch = batch;
+        for (fast, batch) in [(false, 1), (false, 3), (false, 8), (true, 3)] {
+            request.fast = fast;
+            request.experts_per_batch = batch;
+            let plan = request.plan()?;
+            let suffix = if fast { "-fast" } else { "" };
+            let expected =
+                Shard::open(&root.join(format!("{mode}{suffix}-reference.safetensors")))?;
             let mut output = tempfile::NamedTempFile::new_in(root)?;
             engine::sample(&model, &plan, &input, &mut output)?;
             let actual = Shard::open(output.path())?;
@@ -150,7 +155,7 @@ pub fn run(expert_shard: Option<&Path>, pipeline: bool) -> Result<Report> {
                         x[..16].copy_from_slice(f);
                     }
                 }
-                let label = format!("{mode}/{key}/batch-{batch}");
+                let label = format!("{mode}{suffix}/{key}/batch-{batch}");
                 let error = compare(&label, &values, &expected.floats(key, 0..n)?, &noise, 0.025)?;
                 errors.insert(label, error);
             }
