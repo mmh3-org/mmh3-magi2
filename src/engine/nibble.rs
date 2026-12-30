@@ -81,6 +81,36 @@ pub(crate) const fn xor_affine_nibble(word: u32, idx: u8) -> i8 {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    // Each positive E4M3FN byte selects one row of the reconstruction
+    // table. The packed codes are unsigned indices, not signed nibbles.
+    proof fn codebook_entry(word: u32, idx: u8, scale: u8)
+        requires
+            idx < 8,
+            scale < 127,
+        ensures ({
+            let half = (word >> (((idx >> 2u8) * 16u8) as u32)) as u16;
+            let lane = ((idx & 3u8) * 4u8) as u16;
+            let code = (half >> lane) & 15u16;
+            let entry = ((scale as u32) << 4u32) + code as u32;
+            &&& (entry as int) < 127 * 16
+            &&& (entry as int) / 16 == scale as int
+            &&& (entry as int) % 16 == ((word >> ((idx * 4u8) as u32)) & 15u32) as int
+        }),
+    {
+        let half = (word >> (((idx >> 2u8) * 16u8) as u32)) as u16;
+        let lane = ((idx & 3u8) * 4u8) as u16;
+        let code = (half >> lane) & 15u16;
+        let whole = (word >> ((idx * 4u8) as u32)) & 15u32;
+        assert(code <= 15u16 && code as u32 == whole) by (bit_vector)
+            requires
+                idx < 8u8,
+                half == (word >> (((idx >> 2u8) * 16u8) as u32)) as u16,
+                lane == ((idx & 3u8) * 4u8) as u16,
+                code == ((half >> lane) & 15u16),
+                whole == ((word >> ((idx * 4u8) as u32)) & 15u32);
+        assert(((scale as u32) << 4u32) == (scale as u32) * 16u32) by (bit_vector);
+    }
+
     // The BF16 kernel reads each little-endian word as two groups of four lanes.
     proof fn halfword_nibble_matches_xor_affine(word: u32, idx: u8)
         requires idx < 8,

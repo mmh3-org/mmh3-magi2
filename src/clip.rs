@@ -22,7 +22,7 @@ pub struct Request {
     /// Use Metal 4 INT8 activation and attention kernels. Changes routing and output.
     #[arg(long)]
     pub w4a8: bool,
-    /// Use the original MLX gather_qmm expert projections for comparison.
+    /// Use the original MLX expert projections for comparison (gather_qmm or gather_mm).
     #[arg(long, conflicts_with = "w4a8")]
     pub mlx_experts: bool,
     /// Maximum number of adjacent experts per Metal batch.
@@ -72,9 +72,8 @@ pub struct Report<'a> {
 impl Plan {
     pub fn validate_encoding(&self, encoding: Encoding) -> Result<()> {
         ensure!(
-            encoding == Encoding::Signed
-                || (!self.w4a8 && !self.mlx_experts && self.ram_cache_layers == 0),
-            "codebook weights use streamed BF16 projections. Omit --w4a8, --mlx-experts and --ram-cache-layers"
+            encoding == Encoding::Signed || (!self.w4a8 && self.ram_cache_layers == 0),
+            "codebook weights use streamed BF16 projections. Omit --w4a8 and --ram-cache-layers"
         );
         Ok(())
     }

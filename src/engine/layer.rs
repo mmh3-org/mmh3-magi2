@@ -684,7 +684,8 @@ impl Layer<'_> {
     }
 
     fn fill_and_apply(&mut self, input: Array, pool: &mut RawSlotPool) -> Result<Array> {
-        pool.align(&self.weights)?;
+        let worker_weights = self.weights.experts();
+        pool.align(&worker_weights)?;
         let a = self.arch;
         let pinned = self.cache.pin_moe;
         debug_assert_eq!(pool.batch(), self.batch);
@@ -692,10 +693,7 @@ impl Layer<'_> {
         let total_windows = a.heads * windows_per_head;
         let n_slots = pool.len();
         let slot_ptrs: Vec<_> = (0..n_slots).map(|s| pool.ptrs(s)).collect();
-        let worker_weights = Weights {
-            shard: self.weights.shard,
-            prefix: self.weights.prefix.clone(),
-        };
+
         let batch = self.batch;
         let mut workers = plan_readers(8, total_windows);
         let in_flight = 4usize.min(n_slots.saturating_sub(2).max(1));

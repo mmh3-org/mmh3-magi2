@@ -262,12 +262,13 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
     // Pin dense weights in unified memory only when the user opts into RAM caching; keeping
     // them streamed avoids ~12.5 GiB of persistent MLX allocations and prevents VM compression.
     let signed = model.encoding == crate::model::Encoding::Signed;
-    let streamable = signed && !plan.mlx_experts && has_magi2_experts(model.arch);
+    let streamable = !plan.mlx_experts && has_magi2_experts(model.arch);
     let cache_dense = plan.steps > 1 && plan.ram_cache_layers > 0;
     let mut pinned_routed = 0usize;
     let mut caches: Vec<cache::LayerCache> = (0..model.layers.len())
         .map(|idx| {
             let pin = if cache_dense
+                && signed
                 && streamable
                 && model.arch.routed(idx)
                 && pinned_routed < plan.ram_cache_layers
@@ -284,7 +285,12 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
         (0..model.layers.len()).any(|idx| model.arch.routed(idx) && !caches[idx].pin_moe);
     let mut slot_pool = if has_unpinned_routed && streamable {
         let cap = io_plan::pool_capacity(8, 4, 4).expect("valid slot pool capacity");
-        Some(RawSlotPool::new(model.arch, plan.experts_per_batch, cap)?)
+        Some(RawSlotPool::new(
+            model.arch,
+            plan.experts_per_batch,
+            cap,
+            model.encoding,
+        )?)
     } else {
         None
     };

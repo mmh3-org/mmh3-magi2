@@ -66,8 +66,23 @@ fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
     use engine::int4::{Rotation, swiglu};
     let rotation = Rotation::new()?;
     let x = rotation.apply(x)?;
+    use crate::model::Encoding;
+    let codebook = weights.shard.contains("W_gate_up.weight_codebook");
+    let encoding = if codebook {
+        Encoding::Codebook
+    } else {
+        Encoding::Signed
+    };
+    let pool = engine::int4::RawSlotPool::verification(weights, encoding)?;
+    let bank = pool.get(0);
+    let tables = codebook.then(|| weights.expert_tables()).transpose()?;
     // One and two tiles put the tile list in MLX's constant address space.
-    for count in [17, 32, 33, 65, 145] {
+    let counts: &[u32] = if codebook {
+        &[1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 65, 145]
+    } else {
+        &[17, 32, 33, 65, 145]
+    };
+    for &count in counts {
         let tokens: Vec<u32> = (0..count).map(|r| (r * 7 + 3) % 17).collect();
         let local = vec![0u32; tokens.len()];
         let plan = engine::tiles::plan_tiles(&local, 1, engine::kernels::CONVROT_TILE_ROWS);
@@ -80,12 +95,13 @@ fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
         let mut reference = x.take_axis(&rows, 0)?.expand_dims(1)?;
         let mut actual = x.clone();
         for (key, gate) in [("W_gate_up", true), ("W_down", false)] {
-            let packed = weights.raw_matrix(key, 0..1)?;
+            let packed = if gate { &bank.up } else { &bank.dn };
+            let book = bank.codebook(tables.as_ref(), 1, gate)?;
             reference = weights.matrix(key, 0..1)?.forward(&reference, Some(&ids))?;
             if gate {
                 reference = swiglu(&reference)?;
             }
-            actual = engine::kernels::convrot_expert(&actual, &packed, &tiles, &rows, gate)?;
+            actual = engine::kernels::convrot_expert(&actual, book, packed, &tiles, &rows, gate)?;
             let a = actual.as_type::<f32>()?.contiguous()?;
             let b = reference.as_type::<f32>()?.contiguous()?;
             let a = a.try_as_slice::<f32>()?;
@@ -117,6 +133,7 @@ fn check_expert(shard: &Shard) -> Result<f64> {
     };
     let x = weights.float("input")?.as_dtype(Dtype::Bfloat16)?;
     if shard.contains("W_gate_up.weight_codebook") {
+        check_exact_expert(&weights, &x)?;
         use mlx_rs::ops::indexing::IndexOp;
         let rotation = engine::int4::Rotation::new()?;
         let ids = Array::from_slice(&[0u32; 17], &[17]);

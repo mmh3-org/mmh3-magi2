@@ -63,7 +63,7 @@ nix run . -- verify --expert-shard "$models/MAGI-2-INT4-ConvRot/model-00004-of-0
 
 The [W4A8 ConvRot checkpoint](https://huggingface.co/mesmertech/MAGI-2-W4A8-ConvRot/tree/5ea800990cb60b6bdf08a1cc670e2c250e18d9a3) uses 16 reconstruction levels with E4M3 relative scales. Its transformer alone is about 275 GB. Plan with `nix run . -- weights --encoding codebook --models "$models"`, then add `--download` to fetch it. Use `--encoding codebook` with `plan` and `generate`. The checkpoint lives in `$models/MAGI-2-W4A8-ConvRot`. The native `check` and `sample` commands detect the encoding from the model.
 
-The codebook kernel expands each projection to BF16 on the GPU and keeps activations in BF16. We checked real expert weights and a single routed layer, plus a synthetic model. A complete video from that checkpoint remains untested. This path requires streaming and does not accept `--w4a8`, `--ram-cache-layers` above zero or `--mlx-experts`.
+The routed kernel reconstructs signed INT8 levels once per weight window. It multiplies them by FP32 channel scales and rounds to BF16 inside the matrix product. Activations stay in BF16. Other projections expand to BF16 on the GPU. We checked real expert weights and a single routed layer, plus a synthetic model. A complete video from this checkpoint remains untested. Codebook weights require streaming and reject `--w4a8` and `--ram-cache-layers` above zero.
 
 ## Generate a clip
 
@@ -84,7 +84,7 @@ nix run . -- generate --models "$models" --prompt-file prompt.txt \
 
 ### Compare speed and fidelity
 
-Keep the same prompt bytes, seed, dimensions, frame rate, expert batch size and decoder settings. Start with the defaults. To compare the previous sampler maths on the same signed weights, add `--mlx-experts`. This selects MLX `gather_qmm`, the original normalisation, residual updates and attention layout. Use distinct output paths.
+Keep the same prompt bytes, seed, dimensions, frame rate, expert batch size and decoder settings. Start with the defaults. To compare the original sampler maths on the same weights, add `--mlx-experts`. This selects MLX `gather_qmm` for signed weights or `gather_mm` for codebook weights, together with the original normalisation, residual updates and attention layout. Use distinct output paths.
 
 | Option | What changes |
 | --- | --- |
@@ -150,13 +150,13 @@ For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-Con
 nix build .#verify-routes --no-link
 ```
 
-The optional Nix target verified 103 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
+The optional Nix target verified 106 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
 
 | Module | Verified | Properties |
 | --- | ---: | --- |
 | [routes](src/engine/routes.rs) | 29 | Both routing plans preserve every row and its restore index regardless of batch size. |
 | [tiles](src/engine/tiles.rs) | 39 | Expert tiles cover every row once. The dense kernel's band permutation is a bijection. The projection sizes meet the split conditions and the four comparisons recover the original buffer and row from ordered offsets. |
-| [nibble](src/engine/nibble.rs) | 9 | For every 32-bit word and all eight positions, both the signed byte shifts and the four-lane halfword unpack agree with affine decoding. |
+| [nibble](src/engine/nibble.rs) | 12 | For every 32-bit word and all eight positions, both the signed byte shifts and the four-lane halfword unpack agree with affine decoding. Each validated E4M3 scale and unsigned nibble select the intended row and column inside the codebook. |
 | [io_plan](src/engine/io_plan.rs) | 21 | File and buffer page offsets, word alignment, read boundaries, reader capacity, slot ownership states, RAM budget arithmetic, cache boundaries, row rounding and the final projection chunk follow their specifications. |
 | [refiner_grid](src/engine/refiner_grid.rs) | 5 | Checked voxel counts respect the size limit and a successful inverse restores the input permutation. |
 

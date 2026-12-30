@@ -188,11 +188,15 @@ fn codebook_scales_are_budgeted_independently_of_activation_quantisation() {
     );
     assert_eq!(book["frames"], normal["frames"]);
     assert_eq!(book["steps"], 16);
-    for incompatible in [
-        &["--w4a8"][..],
-        &["--ram-cache-layers", "1"],
-        &["--mlx-experts"],
-    ] {
+    let comparison = plan(&["--encoding", "codebook", "--mlx-experts"]);
+    assert_eq!(comparison["mlx_experts"], true);
+    assert_eq!(comparison["encoding"], book["encoding"]);
+    assert_eq!(
+        comparison["packed_expert_batch_bytes"],
+        book["packed_expert_batch_bytes"]
+    );
+    assert_eq!(comparison["steps"], book["steps"]);
+    for incompatible in [&["--w4a8"][..], &["--ram-cache-layers", "1"]] {
         let cmd = [&["plan", "--encoding", "codebook"][..], incompatible].concat();
         assert!(!magi(&cmd).status.success());
     }

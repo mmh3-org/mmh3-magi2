@@ -112,27 +112,7 @@ impl Architecture {
                 *encoding.get_or_insert(layout) == layout,
                 "mixed weight layouts in {prefix}"
             );
-            let mut packed = shape.to_vec();
-            let last = packed.len() - 1;
-            packed[last] /= 2;
-            shard.expect(&format!("{path}.weight"), Dtype::I8, &packed)?;
-            let book = format!("{path}.weight_codebook");
-            match layout {
-                Encoding::Signed => {
-                    ensure!(!shard.contains(&book), "unexpected codebook at {path}");
-                    shard.expect(&format!("{path}.weight_scale"), Dtype::F32, &shape[..last])
-                }
-                Encoding::Codebook => {
-                    packed[last] /= 8;
-                    shard.expect(&book, Dtype::F32, &[16])?;
-                    shard.expect(
-                        &format!("{path}.weight_s_channel"),
-                        Dtype::F32,
-                        &shape[..last],
-                    )?;
-                    shard.expect(&format!("{path}.weight_s_rel"), Dtype::E4m3, &packed)
-                }
-            }
+            layout.validate_matrix(shard, &path, shape)
         };
         let routed = self.routed(layer);
         let groups = if routed { 1 } else { 3 };
@@ -190,6 +170,36 @@ pub enum Encoding {
 }
 
 impl Encoding {
+    pub(crate) fn validate_matrix(self, shard: &Shard, path: &str, shape: &[usize]) -> Result<()> {
+        ensure!(
+            matches!(shape.len(), 2 | 3)
+                && shape.iter().all(|&n| n > 0)
+                && shape[shape.len() - 1].is_multiple_of(16),
+            "invalid projection shape for {path}"
+        );
+        let mut packed = shape.to_vec();
+        let last = packed.len() - 1;
+        packed[last] /= 2;
+        shard.expect(&format!("{path}.weight"), Dtype::I8, &packed)?;
+        let book = format!("{path}.weight_codebook");
+        match self {
+            Encoding::Signed => {
+                ensure!(!shard.contains(&book), "unexpected codebook at {path}");
+                shard.expect(&format!("{path}.weight_scale"), Dtype::F32, &shape[..last])
+            }
+            Encoding::Codebook => {
+                packed[last] /= 8;
+                shard.expect(&book, Dtype::F32, &[16])?;
+                shard.expect(
+                    &format!("{path}.weight_s_channel"),
+                    Dtype::F32,
+                    &shape[..last],
+                )?;
+                shard.expect(&format!("{path}.weight_s_rel"), Dtype::E4m3, &packed)
+            }
+        }
+    }
+
     pub const fn transformer_bytes(self) -> u64 {
         match self {
             Self::Signed => 244_853_249_152,
@@ -341,6 +351,32 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn codebook_validation_requires_all_relative_scales() -> Result<()> {
+        use std::io::Write;
+        for groups in [1usize, 2] {
+            let mut file = tempfile::NamedTempFile::new()?;
+            let length = 104 + 2 * groups;
+            let header = serde_json::to_vec(&serde_json::json!({
+                "w.weight":{"dtype":"I8","shape":[1,2,16],"data_offsets":[0,32]},
+                "w.weight_s_channel":{"dtype":"F32","shape":[1,2],"data_offsets":[32,40]},
+                "w.weight_codebook":{"dtype":"F32","shape":[16],"data_offsets":[40,104]},
+                "w.weight_s_rel":{"dtype":"F8_E4M3","shape":[1,2,groups],"data_offsets":[104,length]}
+            }))?;
+            file.write_all(&(header.len() as u64).to_le_bytes())?;
+            file.write_all(&header)?;
+            file.write_all(&vec![0u8; length])?;
+            let shard = Shard::open(file.path())?;
+            let result = Encoding::Codebook.validate_matrix(&shard, "w", &[1, 2, 32]);
+            if groups == 2 {
+                result?;
+            } else {
+                assert!(result.unwrap_err().to_string().contains("w.weight_s_rel"));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn refuses_index_traversal() -> Result<()> {
         let dir = tempfile::tempdir()?;

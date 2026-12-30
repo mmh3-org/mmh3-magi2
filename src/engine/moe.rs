@@ -15,7 +15,7 @@ use mlx_rs::{
 
 use super::{
     cache::LayerCache,
-    int4::{Int4, Packed, Precision, RawInt4, RawSlotPool, Rotation, Weights, swiglu},
+    int4::{Int4, Packed, Precision, RawInt4, RawSlot, RawSlotPool, Rotation, Weights, swiglu},
     io_plan::{MAX_ROUTES, bucket_rows, vector_tail_rows},
     kernels::{
         CONVROT_TILE_ROWS, W4A8_TILE_ROWS, fused_convrot_blk256_i8, fused_convrot_blk256_i8_active,
@@ -199,6 +199,11 @@ impl Experts<'_> {
         head_tiles: &[Vec<Window>],
         prefetch: PrefetchStream<'_>,
     ) -> Result<Vec<Array>> {
+        let tables = if prefetch.pool.is_codebook() {
+            Some(self.weights.experts().expert_tables()?)
+        } else {
+            None
+        };
         let a = self.arch;
         let k = a.top_k;
         let windows_per_head = a.experts.div_ceil(self.batch);
@@ -239,7 +244,15 @@ impl Experts<'_> {
                             Self::run_group_mpp(q, scale, tokens, tiles, &raw.up, &raw.dn)?
                         }
                         (Activations::Bf16(rot, input), Product::Matrix(tiles)) => {
-                            Self::convrot_group(rot, input, tokens, tiles, &raw.up, &raw.dn)?
+                            Self::convrot_group(
+                                rot,
+                                input,
+                                tokens,
+                                tiles,
+                                raw,
+                                tables.as_ref(),
+                                group.experts.len(),
+                            )?
                         }
                         (Activations::Bf16(rot, input), Product::Vector) => Self::convrot_vectors(
                             rot,
@@ -350,14 +363,30 @@ impl Experts<'_> {
         rotated: &Array,
         tokens: &[u32],
         tile_words: &[u32],
-        up: &RawInt4,
-        down: &RawInt4,
+        slot: &RawSlot,
+        tables: Option<&[Array; 2]>,
+        experts: usize,
     ) -> Result<Array> {
+        use super::kernels::convrot_expert;
         let rows = Array::from_slice(tokens, &[tokens.len() as i32]);
         let tiles = Array::from_slice(tile_words, &[(tile_words.len() / 3) as i32, 3]);
-        let active = super::kernels::convrot_expert(rotated, up, &tiles, &rows, true)?;
+        let active = convrot_expert(
+            rotated,
+            slot.codebook(tables, experts, true)?,
+            &slot.up,
+            &tiles,
+            &rows,
+            true,
+        )?;
         let hidden = rotation.apply(&active)?;
-        super::kernels::convrot_expert(&hidden, down, &tiles, &rows, false)
+        convrot_expert(
+            &hidden,
+            slot.codebook(tables, experts, false)?,
+            &slot.dn,
+            &tiles,
+            &rows,
+            false,
+        )
     }
 
     fn convrot_vectors(
@@ -472,8 +501,10 @@ impl Experts<'_> {
         let ids_slice = all_ids.try_as_slice::<u32>()?;
         let per_head_ids = ids_slice.len() / a.heads;
         let use_windows = prefetch.is_some();
-        let preserve_vectors = !self.precision.is_w4a8();
-        let tile_rows = if preserve_vectors {
+        // Only the signed affine reference switches to quantised GEMV at short tails.
+        let preserve_vectors =
+            !self.precision.is_w4a8() && !prefetch.as_ref().is_some_and(|p| p.pool.is_codebook());
+        let tile_rows = if !self.precision.is_w4a8() {
             CONVROT_TILE_ROWS
         } else {
             W4A8_TILE_ROWS

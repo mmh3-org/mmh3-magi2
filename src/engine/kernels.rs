@@ -19,14 +19,15 @@ const CODEBOOK_EXPAND: &str = r#"
     const uint offset = row * groups + i;
     const uint2 words = uint2(w[2 * offset], w[2 * offset + 1]);
     const uint base = uint(rel[offset]) << 4;
-    const float scale = channel[row];
     _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
         const ushort q=ushort(words[j>>1]>>((j & 1)*16));
-        bfloat4 bf;
-        _Pragma("clang loop unroll(full)") for (short t=0;t<4;++t) {
-            bf[t] = bfloat(float(lut[base+((q>>(4*t))&15)])*scale);
-        }
-        ((device bfloat4*)out)[offset*4+j]=bf;
+        char4 values;
+        _Pragma("clang loop unroll(full)") for (short t=0;t<4;++t)
+            values[t] = lut[base+((q>>(4*t))&15)];
+        if constexpr (LEVELS_ONLY)
+            ((device char4*)out)[offset*4+j] = values;
+        else
+            ((device bfloat4*)out)[offset*4+j] = bfloat4(float4(values) * channel[row]);
     }
 "#;
 
@@ -60,24 +61,63 @@ pub(super) fn expand_codebook(
             && relative.len() <= i32::MAX as usize / 16,
         "invalid codebook shape"
     );
-    ensure!(
-        relative.iter().all(|&v| v < 127),
-        "invalid E4M3 codebook scale"
-    );
+    super::int4::check_relative(relative)?;
     let packed = Array::from_slice(words, &[rows, groups * 2]);
     let scales = Array::from_slice(channel, &[rows]);
     let rel = Array::from_slice(relative, &[rows, groups]);
     let table = Array::from_slice(lut, &[127, 16]);
+    expand_levels(&packed, &scales, &rel, &table, shape, false)
+}
+
+fn expand_levels(
+    words: &Array,
+    scales: &Array,
+    relative: &Array,
+    table: &Array,
+    shape: &[i32],
+    levels_only: bool,
+) -> Result<Array> {
+    let (&width, head) = shape.split_last().context("missing codebook dimensions")?;
+    let rows = head
+        .iter()
+        .try_fold(1i32, |a, &b| a.checked_mul(b))
+        .context("too many codebook rows")?;
+    let groups = width / 16;
+    ensure!(
+        head.iter().all(|&n| n > 0)
+            && rows > 0
+            && groups > 0
+            && width % 16 == 0
+            && rows.checked_mul(width).is_some()
+            && words.dtype() == Dtype::Uint32
+            && words.size() >= (rows * groups * 2) as usize
+            && scales.dtype() == Dtype::Float32
+            && scales.size() >= rows as usize
+            && relative.ndim() == 2
+            && relative.shape()[1] == groups
+            && relative.shape()[0] >= rows
+            && relative.dtype() == Dtype::Uint8
+            && table.shape() == [127, 16]
+            && table.dtype() == Dtype::Int8,
+        "invalid device codebook layout"
+    );
     let out = K_CODEBOOK_EXPAND.with(|kernel| unsafe {
         kernel.apply(
-            &[&packed, &scales, &rel, &table],
+            &[words, scales, relative, table],
             &[MetalKernelOutput {
                 shape: shape.to_vec(),
-                dtype: Dtype::Bfloat16,
+                dtype: if levels_only {
+                    Dtype::Int8
+                } else {
+                    Dtype::Bfloat16
+                },
             }],
             (groups, rows, 1),
             (groups.min(128), 1, 1),
-            MetalKernelApplyOptions::default(),
+            MetalKernelApplyOptions {
+                template_args: vec![("LEVELS_ONLY".into(), TemplateArg::Bool(levels_only))],
+                ..Default::default()
+            },
         )
     })?;
     Ok(out.into_iter().next().unwrap())
@@ -850,8 +890,8 @@ const MPP_W4A8_BLK_DENSE_SRC: &str = r#"
 pub(crate) const CONVROT_TILE_ROWS: usize = 32;
 pub(crate) const W4A8_TILE_ROWS: usize = 64;
 
-// The checkpoint has one scale per row. Round it before expanding each signed nibble
-// so the operands match the reference BF16 affine representation exactly.
+// The affine path rounds the scale to BF16 first. Codebook levels multiply
+// by the original FP32 channel scale and round only the product.
 const MPP_CONVROT_EXPERT_SRC: &str = r#"
     constexpr int K = GATE ? 512 : 2048;
     constexpr int N = GATE ? 4096 : 512;
@@ -865,11 +905,11 @@ const MPP_CONVROT_EXPERT_SRC: &str = r#"
     const uint index = threadgroup_position_in_grid.y * 3;
     const uint begin = tiles[index + 1], end = tiles[index + 2];
     const size_t row0 = size_t(tiles[index]) * N + col + at.y;
-    const device ushort* packed = (const device ushort*)w + row0 * (K / 4) + (at.x >> 2);
     const device bfloat* src[ROWS / 8];
     float scales[4];
     _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; ++i) {
-        scales[i] = float(bfloat(w_scale[row0 + (i >> 1)*STRIDE + (i & 1)*8]));
+        const float scale = w_scale[row0 + (i >> 1)*STRIDE + (i & 1)*8];
+        scales[i] = CODEBOOK ? scale : float(bfloat(scale));
     }
     _Pragma("clang loop unroll(full)") for (short i = 0; i < ROWS / 8; ++i) {
         const uint r = min(begin + at.y + 8*i, end - 1);
@@ -884,10 +924,15 @@ const MPP_CONVROT_EXPERT_SRC: &str = r#"
     for (int k = 0; k < K; k += 16) {
         vec<bfloat, 8> right[2];
         _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
-            const device ushort* p = packed + n * STRIDE * (K / 4) + k / 4;
             _Pragma("clang loop unroll(full)") for (short r = 0; r < 2; ++r) {
-                const ushort raw = p[r * 8 * (K / 4)];
-                const float4 q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
+                const size_t offset = (row0 + n*STRIDE + r*8) * K + k + at.x;
+                float4 q;
+                if constexpr (CODEBOOK) {
+                    q = float4(((const device char4*)w)[offset / 4]);
+                } else {
+                    const ushort raw = ((const device ushort*)w)[offset / 4];
+                    q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
+                }
                 const bfloat4 scaled = bfloat4(q * scales[2*n + r]);
                 _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
                     right[n][4*r + j] = scaled[j];
@@ -2103,6 +2148,7 @@ pub fn mpp_w4a8_blk_moe_gate_up_swiglu(
 
 pub(crate) fn convrot_expert(
     input: &Array,
+    codebook: Option<super::int4::ExpertCodebook<'_>>,
     bank: &super::int4::RawInt4,
     tiles: &Array,
     tokens: &Array,
@@ -2128,9 +2174,34 @@ pub(crate) fn convrot_expert(
             && rows > 0,
         "invalid MAGI-2 ConvRot expert layout"
     );
+    let levels = if let Some(book) = &codebook {
+        let count = i32::try_from(book.experts)?;
+        ensure!(
+            (1..=bank.codes.shape()[0]).contains(&count),
+            "invalid codebook expert count"
+        );
+        // Only this window has validated relative scales. A partial last
+        // window can reuse storage from a larger one.
+        Some(expand_levels(
+            &bank.codes,
+            &bank.scales,
+            book.relative,
+            book.table,
+            &[count, n, k],
+            true,
+        )?)
+    } else {
+        None
+    };
     let out = K_MPP_CONVROT_EXPERT.with(|kernel| unsafe {
         kernel.apply(
-            &[input, &bank.codes, &bank.scales, tiles, tokens],
+            &[
+                input,
+                levels.as_ref().unwrap_or(&bank.codes),
+                &bank.scales,
+                tiles,
+                tokens,
+            ],
             &[MetalKernelOutput {
                 shape: vec![rows, if gate { n / 2 } else { n }],
                 dtype: Dtype::Bfloat16,
@@ -2140,6 +2211,7 @@ pub(crate) fn convrot_expert(
             MetalKernelApplyOptions {
                 template_args: vec![
                     ("GATE".into(), TemplateArg::Bool(gate)),
+                    ("CODEBOOK".into(), TemplateArg::Bool(codebook.is_some())),
                     ("ROWS".into(), TemplateArg::Int(CONVROT_TILE_ROWS as i32)),
                 ],
                 ..Default::default()

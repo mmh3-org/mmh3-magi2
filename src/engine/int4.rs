@@ -21,7 +21,7 @@ pub struct Weights<'a> {
     pub prefix: String,
 }
 
-impl Weights<'_> {
+impl<'a> Weights<'a> {
     pub fn float(&self, key: &str) -> Result<Array> {
         let key = format!("{}{key}", self.prefix);
         let shape = self.shard.shape(&key)?;
@@ -96,6 +96,22 @@ impl Weights<'_> {
         })
     }
 
+    pub(super) fn experts(&self) -> Weights<'a> {
+        Weights {
+            shard: self.shard,
+            prefix: format!("{}mlp.moe_mlp.", self.prefix),
+        }
+    }
+
+    pub(crate) fn expert_tables(&self) -> Result<[Array; 2]> {
+        let table = |key: &str| -> Result<Array> {
+            let name = format!("{}{key}.weight_codebook", self.prefix);
+            let levels = self.shard.floats(&name, 0..16)?;
+            Ok(Array::from_slice(&codebook_table(&levels)?, &[127, 16]))
+        };
+        Ok([table("W_gate_up")?, table("W_down")?])
+    }
+
     /// # Safety
     /// The calling worker must own the slot exclusively until the read returns.
     /// No CPU or GPU operation may read or write its storage during that interval.
@@ -105,10 +121,28 @@ impl Weights<'_> {
         range: Range<usize>,
         ptrs: &SlotPtrs,
     ) -> Result<()> {
-        let up_w_name = format!("{}mlp.moe_mlp.W_gate_up.weight", self.prefix);
-        let up_s_name = format!("{}mlp.moe_mlp.W_gate_up.weight_scale", self.prefix);
-        let dn_w_name = format!("{}mlp.moe_mlp.W_down.weight", self.prefix);
-        let dn_s_name = format!("{}mlp.moe_mlp.W_down.weight_scale", self.prefix);
+        let up_w_name = format!("{}W_gate_up.weight", self.prefix);
+        let dn_w_name = format!("{}W_down.weight", self.prefix);
+        let suffix = if ptrs.relative.is_some() {
+            "s_channel"
+        } else {
+            "scale"
+        };
+        let up_s_name = format!("{up_w_name}_{suffix}");
+        let dn_s_name = format!("{dn_w_name}_{suffix}");
+        if let Some(buffers) = ptrs.relative {
+            for ((base, capacity), name) in buffers.into_iter().zip([&up_w_name, &dn_w_name]) {
+                // SAFETY: Relative scales are separate arrays owned by the same checked-out slot.
+                let dst = unsafe { std::slice::from_raw_parts_mut(base, capacity) };
+                let len = self.shard.read_into_slot(
+                    &format!("{name}_s_rel"),
+                    shard::Dtype::E4m3,
+                    range.clone(),
+                    dst,
+                )?;
+                check_relative(&dst[..len])?;
+            }
+        }
         // SAFETY: Caller's channel-based slot ownership protocol guarantees exclusive mutable
         // access to this slot's shared MTLBuffers while checked out by a reader worker.
         let (up_w, up_s, dn_w, dn_s) = unsafe {
@@ -158,6 +192,7 @@ pub(super) struct SlotPtrs {
     dn_w_len: usize,
     dn_s_ptr: *mut u8,
     dn_s_len: usize,
+    relative: Option<[(*mut u8, usize); 2]>,
 }
 
 // Workers borrow these addresses from the pool for the duration of a scoped
@@ -170,13 +205,74 @@ pub(crate) struct RawSlot {
     pub dn: RawInt4,
     ptrs: SlotPtrs,
     buffers: [Array; 2],
+    relative: Option<RelativeScales>,
+}
+
+struct RelativeScales {
+    buffers: [Array; 2],
+    values: [Array; 2],
+}
+
+impl RelativeScales {
+    fn new(zeros: &[u32], up: [i32; 2], down: [i32; 2]) -> Result<Self> {
+        let (a, u) = allocate_codes(zeros, &up)?;
+        let (b, d) = allocate_codes(zeros, &down)?;
+        Ok(Self {
+            buffers: [a, b],
+            values: [u.view::<u8>()?, d.view::<u8>()?],
+        })
+    }
+
+    fn align(&mut self, offsets: [usize; 2]) -> Result<[(*mut u8, usize); 2]> {
+        for ((value, buffer), offset) in self.values.iter_mut().zip(&self.buffers).zip(offsets) {
+            let shape = value.shape();
+            let words = [shape[0], shape[1] / 4];
+            *value = code_view(buffer, &words, offset)?.view::<u8>()?;
+            value.eval()?;
+        }
+        let pointers = self
+            .values
+            .each_ref()
+            .map(|a| (u8::array_data(a).cast_mut(), a.nbytes()));
+        ensure!(
+            pointers.iter().all(|(ptr, _)| !ptr.is_null()),
+            "missing relative scale storage"
+        );
+        Ok(pointers)
+    }
+}
+
+pub(crate) struct ExpertCodebook<'a> {
+    pub(super) relative: &'a Array,
+    pub(super) table: &'a Array,
+    pub(super) experts: usize,
+}
+
+impl RawSlot {
+    pub(crate) fn codebook<'a>(
+        &'a self,
+        tables: Option<&'a [Array; 2]>,
+        experts: usize,
+        gate: bool,
+    ) -> Result<Option<ExpertCodebook<'a>>> {
+        let idx = usize::from(!gate);
+        match (&self.relative, tables) {
+            (None, None) => Ok(None),
+            (Some(scales), Some(lut)) => Ok(Some(ExpertCodebook {
+                relative: &scales.values[idx],
+                table: &lut[idx],
+                experts,
+            })),
+            _ => anyhow::bail!("expert bank and lookup table disagree"),
+        }
+    }
 }
 
 /// A streaming layer reuses a small ring. A pinned layer keeps one slot per window.
 pub(crate) struct RawSlotPool {
     slots: Vec<RawSlot>,
     batch: usize,
-    offsets: Option<[usize; 2]>,
+    offsets: Option<[usize; 4]>,
 }
 
 fn code_view(buffer: &Array, shape: &[i32], offset: usize) -> Result<Array> {
@@ -199,16 +295,21 @@ fn allocate_codes(zeros: &[u32], shape: &[i32]) -> Result<(Array, Array)> {
 
 impl RawSlotPool {
     pub(super) fn align(&mut self, weights: &Weights<'_>) -> Result<()> {
-        let mut offsets = [0, 0];
-        for (off, name) in offsets.iter_mut().zip(["W_gate_up", "W_down"]) {
-            *off = weights
-                .shard
-                .page_offset(&format!("{}mlp.moe_mlp.{name}.weight", weights.prefix))?;
+        let mut offsets = [0; 4];
+        for (i, name) in ["W_gate_up", "W_down"].iter().enumerate() {
+            let base = format!("{}{name}.weight", weights.prefix);
+            offsets[i] = weights.shard.page_offset(&base)?;
+            if self.is_codebook() {
+                offsets[i + 2] = weights.shard.page_offset(&format!("{base}_s_rel"))?;
+            }
         }
         if self.offsets == Some(offsets) {
             return Ok(());
         }
         for slot in &mut self.slots {
+            if let Some(relative) = slot.relative.as_mut() {
+                slot.ptrs.relative = Some(relative.align([offsets[2], offsets[3]])?);
+            }
             slot.up.codes = code_view(&slot.buffers[0], slot.up.codes.shape(), offsets[0])?;
             slot.dn.codes = code_view(&slot.buffers[1], slot.dn.codes.shape(), offsets[1])?;
             slot.ptrs.up_w_ptr = u32::array_data(&slot.up.codes).cast_mut().cast();
@@ -222,16 +323,33 @@ impl RawSlotPool {
         Ok(())
     }
 
-    pub(crate) fn new(arch: Architecture, batch: usize, n_slots: usize) -> Result<Self> {
-        Self::allocate(arch, batch, n_slots, false)
+    pub(crate) fn new(
+        arch: Architecture,
+        batch: usize,
+        n_slots: usize,
+        encoding: crate::model::Encoding,
+    ) -> Result<Self> {
+        Self::allocate(arch, batch, n_slots, false, encoding)
     }
 
     pub(crate) fn pinned(arch: Architecture, batch: usize) -> Result<Self> {
         ensure!(batch > 0);
-        Self::allocate(arch, batch, arch.heads * arch.experts.div_ceil(batch), true)
+        Self::allocate(
+            arch,
+            batch,
+            arch.heads * arch.experts.div_ceil(batch),
+            true,
+            crate::model::Encoding::Signed,
+        )
     }
 
-    fn allocate(arch: Architecture, batch: usize, n_slots: usize, resident: bool) -> Result<Self> {
+    fn allocate(
+        arch: Architecture,
+        batch: usize,
+        n_slots: usize,
+        resident: bool,
+        encoding: crate::model::Encoding,
+    ) -> Result<Self> {
         ensure!(
             has_magi2_experts(arch) && batch > 0 && n_slots > 0,
             "invalid RawSlotPool parameters"
@@ -266,7 +384,18 @@ impl RawSlotPool {
 
             // MLX owns these fresh contiguous buffers. Derive raw pointers from the
             // allocation directly, never by casting a shared Rust slice to writable.
+            // Each packed word in the scale buffers holds four groups of 16 weights.
+            let relative = if encoding == crate::model::Encoding::Codebook {
+                Some(RelativeScales::new(
+                    &codes,
+                    [b * h2, d / 64],
+                    [b * d, h8 / 8],
+                )?)
+            } else {
+                None
+            };
             let ptrs = SlotPtrs {
+                relative: None,
                 up_w_ptr: u32::array_data(&up_codes).cast_mut().cast(),
                 up_w_len: up_codes.nbytes(),
                 up_s_ptr: f32::array_data(&up_scales).cast_mut().cast(),
@@ -294,6 +423,7 @@ impl RawSlotPool {
                 },
                 ptrs,
                 buffers: [up_buffer, dn_buffer],
+                relative,
             });
         }
         Ok(Self {
@@ -301,6 +431,36 @@ impl RawSlotPool {
             batch,
             offsets: None,
         })
+    }
+
+    pub(crate) fn verification(
+        weights: &Weights<'_>,
+        encoding: crate::model::Encoding,
+    ) -> Result<Self> {
+        let arch = crate::model::MAGI2;
+        for (key, n, k) in [
+            ("W_gate_up", 2 * arch.expert_hidden, arch.expert_dim),
+            ("W_down", arch.expert_dim, arch.expert_hidden),
+        ] {
+            encoding.validate_matrix(
+                weights.shard,
+                &format!("{}{key}", weights.prefix),
+                &[1, n, k],
+            )?;
+        }
+        // One active expert in a two-expert slot also exercises the partial final window.
+        let mut pool = Self::new(arch, 2, 1, encoding)?;
+        pool.align(weights)?;
+        // SAFETY: This pool is fresh, exclusively owned and has no GPU consumers.
+        #[allow(unsafe_code)]
+        unsafe {
+            weights.read_raw_into_slot(0..1, pool.ptrs(0))?;
+        }
+        Ok(pool)
+    }
+
+    pub(super) fn is_codebook(&self) -> bool {
+        self.slots[0].relative.is_some()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -320,8 +480,8 @@ impl RawSlotPool {
     }
 }
 
-/// Raw signed INT4 expert bank stored without CPU XOR or BF16 scale/bias expansion.
-/// Both MPP paths consume these codes directly (`nibble.rs` proves bit-equivalence).
+/// Packed checkpoint words and their channel scales. Codebook banks also
+/// need the slot's relative scales before the expert product.
 #[derive(Clone)]
 pub struct RawInt4 {
     pub codes: Array,
@@ -486,6 +646,14 @@ pub(super) enum Packed {
     },
 }
 
+pub(crate) fn check_relative(bytes: &[u8]) -> Result<()> {
+    ensure!(
+        bytes.iter().all(|&v| v < 127),
+        "invalid E4M3 codebook scale"
+    );
+    Ok(())
+}
+
 fn codebook_table(levels: &[f32]) -> Result<Vec<i8>> {
     ensure!(
         levels.len() == 16 && levels.iter().all(|x| x.is_finite()),
@@ -623,6 +791,24 @@ impl Int4 {
 mod tests {
     use super::*;
     use crate::engine::kernels::fused_swiglu_convrot;
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn relative_scale_views_keep_their_byte_shapes_across_shards() -> Result<()> {
+        let zeros = vec![0u32; PAGE_BYTES / 4 + 4096];
+        let mut scales = RelativeScales::new(&zeros, [512, 8], [32, 32])?;
+        for offsets in [[1416, 14664], [0, 4092], [14664, 1416]] {
+            let ptrs = scales.align(offsets)?;
+            for i in 0..2 {
+                let (ptr, bytes) = ptrs[i];
+                assert_eq!((ptr as usize) % PAGE_BYTES, offsets[i]);
+                let expected = if i == 0 { [512, 32] } else { [32, 128] };
+                assert_eq!(scales.values[i].shape(), expected);
+                assert_eq!(bytes, (expected[0] * expected[1]) as usize);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn codebook_decodes_subnormals_ties_and_saturation() -> Result<()> {

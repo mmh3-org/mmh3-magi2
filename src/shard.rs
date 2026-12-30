@@ -290,7 +290,7 @@ impl Shard {
         // Darwin can cache almost an entire large F_NOCACHE read if either end
         // misses a page boundary. Keep the two partial pages separate.
         let mut offset = rows.offset;
-        let (prefix, body) = if dtype == Dtype::I8
+        let (prefix, body) = if matches!(dtype, Dtype::I8 | Dtype::E4m3)
             && span.len() >= PAGE_BYTES
             && page_shift(offset as usize, span.as_ptr() as usize) == 0
         {
@@ -354,24 +354,30 @@ mod tests {
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn streaming_reads_only_the_requested_rows_and_keeps_the_edges() -> Result<()> {
+        check_streamed_rows(Dtype::I8, 14664)?;
+        check_streamed_rows(Dtype::E4m3, 1416)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    fn check_streamed_rows(dtype: Dtype, position: usize) -> Result<()> {
         use crate::engine::io_plan::{PAGE_BYTES, page_shift};
         let mut file = tempfile::NamedTempFile::new()?;
         let length = PAGE_BYTES * 3;
-        let mut header = format!(
-            r#"{{"w":{{"dtype":"I8","shape":[3,{PAGE_BYTES}],"data_offsets":[0,{length}]}}}}"#
-        );
-        header.extend(std::iter::repeat_n(' ', 14664 - 8 - header.len()));
+        let mut header = serde_json::to_vec(&serde_json::json!({
+            "w":{"dtype":dtype,"shape":[3,PAGE_BYTES],"data_offsets":[0,length]}
+        }))?;
+        header.resize(position - 8, b' ');
         file.write_all(&(header.len() as u64).to_le_bytes())?;
-        file.write_all(header.as_bytes())?;
+        file.write_all(&header)?;
         let input: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
         file.write_all(&input)?;
         let shard = Shard::open_nocache(file.path())?;
         let offset = shard.page_offset("w")?;
-        assert_eq!(offset, 14664);
+        assert_eq!(offset, position);
         for misalign in [0, 1] {
             let mut buf = vec![255; length + PAGE_BYTES + 1];
             let start = page_shift(offset, buf.as_ptr() as usize) + misalign;
-            let written = shard.read_into_slot("w", Dtype::I8, 1..3, &mut buf[start..])?;
+            let written = shard.read_into_slot("w", dtype, 1..3, &mut buf[start..])?;
             assert_eq!(written, 2 * PAGE_BYTES);
             assert_eq!(&buf[start..start + written], &input[PAGE_BYTES..]);
             assert!(
@@ -384,7 +390,7 @@ mod tests {
         let mut buf = vec![0; length];
         assert!(
             shard
-                .read_into_slot("w", Dtype::I8, 0..3, &mut buf[1..])
+                .read_into_slot("w", dtype, 0..3, &mut buf[1..])
                 .is_err()
         );
         assert!(
@@ -392,18 +398,10 @@ mod tests {
                 .read_into_slot("w", Dtype::F32, 0..3, &mut buf)
                 .is_err()
         );
-        assert!(
-            shard
-                .read_into_slot("w", Dtype::I8, 1..4, &mut buf)
-                .is_err()
-        );
+        assert!(shard.read_into_slot("w", dtype, 1..4, &mut buf).is_err());
         file.as_file()
             .set_len(file.as_file().metadata()?.len() - 1)?;
-        assert!(
-            shard
-                .read_into_slot("w", Dtype::I8, 0..3, &mut buf)
-                .is_err()
-        );
+        assert!(shard.read_into_slot("w", dtype, 0..3, &mut buf).is_err());
         Ok(())
     }
 
