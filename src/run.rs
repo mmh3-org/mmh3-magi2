@@ -122,7 +122,7 @@ pub struct Generate {
     /// Decode video on the Apple GPU using PyTorch MPS. Pixels can differ from CPU decoding.
     #[arg(long)]
     mps_decode: bool,
-    /// Run the Turbo-VAED FP32 convolutions in CPU accumulation order on Metal.
+    /// Decode Turbo-VAED windows on Metal with FP32 convolutions and normalisation.
     #[arg(long, conflicts_with = "mps_decode")]
     metal_decode: bool,
     /// Encode the prompt on the GPU with PyTorch MPS. The resulting text features can differ.

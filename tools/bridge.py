@@ -562,7 +562,7 @@ def parser() -> argparse.ArgumentParser:
         video.add_argument(
             "--metal-decode",
             action="store_true",
-            help="run Turbo-VAED convolutions on Metal in CPU accumulation order",
+            help="decode Turbo-VAED windows on Metal with FP32 convolutions and normalisation",
         )
         video.add_argument(
             "--mps-decode",

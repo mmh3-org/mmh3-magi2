@@ -531,6 +531,124 @@ class BridgeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     m(x[:, :-1])
 
+    def test_turbo_activations_visit_incomplete_vectors_per_worker(self):
+        indices = turbo_metal.scalar_tail_indices
+        self.assertEqual(indices(31, 6), list(range(24, 31)))
+        self.assertEqual(indices(147456, 6), [])
+        self.assertEqual(indices(1048576, 4), [])
+        self.assertEqual(
+            indices(1048576, 6),
+            [
+                174760,
+                174761,
+                174762,
+                349523,
+                349524,
+                349525,
+                524286,
+                524287,
+                524288,
+                699049,
+                699050,
+                699051,
+                873812,
+                873813,
+                873814,
+                1048575,
+            ],
+        )
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_turbo_vector_relu_preserves_nan_and_signed_zero_behaviour(self):
+        codec = bridge.backend_module(BACKEND, "turbo_vaed")
+        norm = turbo_metal.Normalise(codec)
+        x = torch.tensor(
+            [
+                0.0,
+                -0.0,
+                float("nan"),
+                -float("nan"),
+                float("inf"),
+                -float("inf"),
+                1.0,
+                -1.0,
+            ]
+        )
+        actual = x.to("mps")
+        norm.shader.turbo_activate(actual, norm.RELU, threads=(8,), group_size=(8,))
+        self.assertTrue(
+            torch.equal(actual.cpu().view(torch.int32), x.relu().view(torch.int32))
+        )
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_turbo_normalisation_preserves_cpu_reduction_and_activation_tails(self):
+        codec = bridge.backend_module(BACKEND, "turbo_vaed")
+        norm = turbo_metal.Normalise(codec)
+        rng = torch.Generator().manual_seed(123)
+        with torch.inference_mode():
+            for shape in (
+                (1, 64, 3, 16, 16),
+                (1, 128, 25, 36, 44),
+                (1, 128, 4, 28, 32),
+                (1, 256, 5, 16, 16),
+                (1, 256, 1, 9, 11),
+                (1, 512, 8, 16, 16),
+            ):
+                x = torch.randn(shape, generator=rng)
+                x.flatten()[1:3] = torch.tensor([0.0, -0.0])
+                x.flatten()[-1] = -0.0
+                for op, activation in (
+                    (norm.NONE, lambda v: v),
+                    (norm.RELU, torch.relu),
+                    (norm.SILU, F.silu),
+                ):
+                    with self.subTest(shape=shape, op=op):
+                        eps = 1e-6 if op == norm.NONE else 1e-8
+                        expected = activation(codec._norm(x, eps))
+                        actual = norm(x.to("mps"), op, eps).cpu()
+                        self.assertTrue(
+                            torch.equal(
+                                actual.view(torch.int32), expected.view(torch.int32)
+                            )
+                        )
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_turbo_residual_windows_match_before_pixel_conversion(self):
+        codec = bridge.backend_module(BACKEND, "turbo_vaed")
+
+        class Tiny(torch.nn.Module):
+            first = step = 7
+            forward = codec.TurboDecoder.forward
+            windows = codec.TurboDecoder.windows
+
+            def __init__(self):
+                super().__init__()
+                self.conv_in = codec._Conv(48, 64)
+                self.mid_block = codec._Block(64, 64, 1)
+                self.up_blocks = torch.nn.ModuleList(
+                    [
+                        codec._Block(64, 128, 1, upscale=True, temporal=True),
+                        codec._Block(128, 64, 1, upscale=True, temporal=True),
+                    ]
+                )
+                self.conv_out = codec._Conv(64, 12)
+
+        with torch.inference_mode(), torch.random.fork_rng(devices=[]):
+            torch.manual_seed(9)
+            model = Tiny().eval()
+            z = torch.randn(1, 48, 9, 4, 8)
+            expected = tuple(model.windows(z))
+            decoder = turbo_metal.Decoder(model, codec)
+            actual = tuple(decoder.windows(z))
+            self.assertEqual([c.shape[1] for c in actual], [25, 8])
+            for a, b in zip(actual, expected, strict=True):
+                self.assertTrue(
+                    torch.equal(
+                        a.contiguous().view(torch.int32),
+                        b.contiguous().view(torch.int32),
+                    )
+                )
+
     def test_turbo_rejects_different_spatial_resampling(self):
         codec = bridge.backend_module(BACKEND, "turbo_vaed")
         block = codec._Upsample(64, False)

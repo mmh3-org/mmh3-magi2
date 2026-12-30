@@ -15,9 +15,10 @@ We tested an M5 Max with 128 GiB of unified memory and an internal SSD. The mini
 | One 40-layer pass on the same prepared input | Original MLX projections | 146.28 s | Reference video and audio tensors |
 | Same pass | Specialised Metal kernels with fused routing, 16 experts per batch | 88.70 s | Identical output file, 4.36 GiB peak MLX allocation |
 | 41-frame latents to MP4, 512-pixel tiles | CPU video and audio | 200.08 s | Reference MP4 |
-| Same latents and tile size | Metal convolutions, CPU audio | 23.94 s | Byte-identical MP4 |
+| Same latents and tile size | Metal convolutions, CPU normalisation and audio | 23.94 s | Byte-identical MP4 |
+| Same latents and tile size | Metal decoder windows, CPU audio | 19.10 s | Byte-identical MP4 |
 
-Active time includes work from launch to output for whole clips. The one-pass tests omit text encoding and decoding. The last two rows include the audio decoder and FFmpeg. They reuse the same saved latents and omit sampling. The Mac was shared. Times exclude time paused for other jobs, and runs made at different times can differ in cache state and memory pressure. These are individual observations. Equality is for the measured inputs and software versions.
+Active time includes work from launch to output for whole clips. The one-pass tests omit text encoding and decoding. The last three rows include the audio decoder and FFmpeg. They reuse the same saved latents and omit sampling. The Mac was shared. Times exclude time paused for other jobs, and runs made at different times can differ in cache state and memory pressure. These are individual observations. Equality is for the measured inputs and software versions.
 
 The older 17-minute result at 640 × 352 used a different workload with INT8 activations, ten steps, residual reuse and GPU video decoding. In a separate 896 × 512 comparison on the same seed those settings gave SSIM 0.8724 and PSNR 25.07 dB against the 16-step reference. Keep them off for fidelity comparisons.
 
@@ -95,7 +96,7 @@ Keep the same prompt bytes, seed, dimensions, frame rate, expert batch size and 
 | `--step-cache 0.22` | Reuse the middle 36-layer residual when the accumulated change in outer blocks is small. The default threshold is zero. |
 | `--metal-text` | Run only the large BF16 Qwen3.5-27B projections on Metal. The kernel follows the pinned arm64 CPU dot-product order. The other operations stay on the CPU. Incompatible with `--mps-text`. |
 | `--mps-text` | Encode the prompt on the Apple GPU. Text features can change. |
-| `--metal-decode` | Run Turbo-VAED convolutions on Metal with FP32 fused multiply-adds in the pinned CPU order. Keep normalisation, tiling and audio on the CPU. Mutually exclusive with `--mps-decode`. |
+| `--metal-decode` | Keep Turbo-VAED windows on Metal for FP32 convolutions, normalisation, activations and residuals. Match the pinned arm64 accumulation order. Tiling and audio stay on the CPU. Mutually exclusive with `--mps-decode`. |
 | `--mps-decode` | Decode the full video network on the Apple GPU. Pixels can change. Audio stays on the CPU. |
 
 For example, to reproduce the settings of the earlier short run, use the following command. Expect differences in motion, fine detail and audio.
@@ -174,7 +175,9 @@ nix develop .#media --command cargo run --release --locked -- verify
 
 The default development shell provides the Rust toolchain, CMake, formatting and repository hooks. The media shell adds the environment for the Python tools. GPU tests run separately with `cargo test --release --locked -- --ignored --test-threads=1`. On Unix hosts without Metal, `cargo test --locked --no-default-features` exercises the planner and shard reader.
 
-The local Metal tests compare all seven supported Qwen projection shapes and the Turbo-VAED convolutions with the pinned CPU implementation. They cover partial tiles, temporal boundaries and widths that leave a partial group of four pixels.
+The local Metal tests compare all seven supported Qwen projection shapes and the Turbo-VAED decoder with the pinned CPU implementation. They cover partial tiles, temporal boundaries and widths that leave a partial group of four pixels. They also compare the FP32 values from overlapping decoder windows before conversion to pixels.
+
+The large 3D convolutions use 64 output channels and 16 pixels per SIMD group. Normalisation follows the two levels of 16 partial sums used by the pinned PyTorch build. The decoder uses the CPU for spatial planes that leave an incomplete group of 32 positions and for the scalar ReLU and SiLU tails of each CPU task. A different PyTorch build or CPU thread count can change the reference rounding. The order of accumulation in Metal matrix operations can also differ between Apple GPU generations.
 
 ```sh
 nix develop .#media --command sh -c 'MAGI2_TEST_METAL=1 "$MAGI2_PYTHON" -B tools/test_bridge.py'
