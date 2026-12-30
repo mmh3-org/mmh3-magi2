@@ -75,7 +75,7 @@ nix run . -- generate --models "$models" --prompt-file prompt.txt \
   --seed 42 --out boat.mp4
 ```
 
-On the tested M5 Max, this runs the full 16-step schedule at the comparison resolution. A five-second request yields 65 frames at 12.5 fps (5.2 seconds). The two Metal switches accelerate only prompt projection and video decoding.
+On the tested M5 Max, this runs the full 16-step schedule at the comparison resolution. A five-second request yields 65 frames at 12.5 fps (5.2 seconds). The two Metal switches accelerate prompt encoding and video decoding.
 
 ```sh
 nix run . -- generate --models "$models" --prompt-file prompt.txt \
@@ -94,7 +94,7 @@ Keep the same prompt bytes, seed, dimensions, frame rate, expert batch size and 
 | `--w4a8` | Use the signed checkpoint with INT8 activations in eligible projections and attention. This can change routing. |
 | `--fast` | Use the [ten-step schedule](https://github.com/hibalos/magi2-single-gpu-bench#readme) with Euler updates for video and variable-step Adams–Bashforth for intermediate audio updates. Omit `--fast` to set `--steps N` and use the original Euler schedule. |
 | `--step-cache 0.22` | Reuse the middle 36-layer residual when the accumulated change in outer blocks is small. The default threshold is zero. |
-| `--metal-text` | Run only the large BF16 Qwen3.5-27B projections on Metal. The kernel follows the pinned arm64 CPU dot-product order. The other operations stay on the CPU. Incompatible with `--mps-text`. |
+| `--metal-text` | Run the large BF16 Qwen3.5-27B projections and four-tap causal convolutions on Metal in the pinned arm64 reduction order. Keep the remaining text operations on the CPU. Incompatible with `--mps-text`. |
 | `--mps-text` | Encode the prompt on the Apple GPU. Text features can change. |
 | `--metal-decode` | Keep Turbo-VAED windows on Metal for FP32 convolutions, normalisation, activations and residuals. Match the pinned arm64 accumulation order. Tiling and audio stay on the CPU. Mutually exclusive with `--mps-decode`. |
 | `--mps-decode` | Decode the full video network on the Apple GPU. Pixels can change. Audio stays on the CPU. |
@@ -125,6 +125,10 @@ A five-second request starts with 17 latent frames and refines to 33. At 25 fps 
 This combination of the original base model and Preview Refiner is experimental. Tests with a person jumping rope showed blurred faces and duplicate ropes even with the full temporal grid. Use the native resolution for visual comparisons.
 
 ## How it works
+
+With `--metal-text`, safetensors reads the seven large Qwen projection shapes directly into shared Metal buffers. For 64 to 512 input tokens the encoder packs every 32nd feature together, computes eight FP32 partial results per output element and reduces them in the pinned arm64 order. Other lengths use direct dot products. A separate kernel handles the four-tap convolution in the 47 linear attention layers. The pinned CPU fallback would launch a convolution for each of the 10,240 channels.
+
+We timed the 62-layer encoder with the same 330-token prompt, including its template. Two runs of the previous Metal projections with CPU convolution took 22.41 s and 20.80 s. The two runs between them took 17.34 s and 12.11 s with the new kernels. Memory pressure varied on this shared Mac. All four runs matched the CPU reference bit for bit across 267 × 5,120 BF16 values. The timing starts with token IDs and ends with features on the CPU. It excludes process start-up, tokenisation, sampling and decoding.
 
 - The [mmh3](https://github.com/mmh3-org/mmh3) style CLI prepares the prompt with Qwen3.5-27B and optionally encodes the first frame with the Wan VAE. This process exits before sampling.
 - Rust runs 40 joint video and audio transformer layers. Attention uses 64 query heads, eight key/value heads, rotary positions and sink logits. Each routed layer selects eight out of 256 experts for each of 16 router heads.
@@ -175,9 +179,9 @@ nix develop .#media --command cargo run --release --locked -- verify
 
 The default development shell provides the Rust toolchain, CMake, formatting and repository hooks. The media shell adds the environment for the Python tools. GPU tests run separately with `cargo test --release --locked -- --ignored --test-threads=1`. On Unix hosts without Metal, `cargo test --locked --no-default-features` exercises the planner and shard reader.
 
-The local Metal tests compare all seven supported Qwen projection shapes and the Turbo-VAED decoder with the pinned CPU implementation. They cover partial tiles, temporal boundaries and widths that leave a partial group of four pixels. They also compare the FP32 values from overlapping decoder windows before conversion to pixels.
+The local Metal tests compare all seven supported Qwen projection shapes, the linear attention convolution and the Turbo-VAED decoder with the pinned CPU implementation. They cover partial tiles, temporal boundaries and widths that leave a partial group of four pixels. They also compare the FP32 values from overlapping decoder windows before conversion to pixels.
 
-The large 3D convolutions use 64 output channels and 16 pixels per SIMD group. Normalisation follows the two levels of 16 partial sums used by the pinned PyTorch build. The decoder uses the CPU for spatial planes that leave an incomplete group of 32 positions and for the scalar ReLU and SiLU tails of each CPU task. A different PyTorch build or CPU thread count can change the reference rounding. The order of accumulation in Metal matrix operations can also differ between Apple GPU generations.
+The large 3D convolutions use 64 output channels and 16 pixels per SIMD group. Normalisation follows the two levels of 16 partial sums used by the pinned PyTorch build. The decoder uses the CPU for spatial planes that leave an incomplete group of 32 positions and for the scalar ReLU and SiLU tails of each CPU task. A different PyTorch build or CPU thread count can change the reference rounding. Metal matrix accumulation order and the layout of SIMD matrix fragments can also differ between Apple GPU generations. The Qwen projection kernel uses the layout tested on M5.
 
 ```sh
 nix develop .#media --command sh -c 'MAGI2_TEST_METAL=1 "$MAGI2_PYTHON" -B tools/test_bridge.py'

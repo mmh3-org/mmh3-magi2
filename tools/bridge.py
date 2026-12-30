@@ -12,7 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 
 BACKEND_ALIAS = "_magi2_wrapper_backend"
@@ -168,26 +168,33 @@ def _encode_sequences_fast(
 
         layer_keys = [list(layer.state_dict().keys()) for layer in model.layers]
         projected = None
+        convolution = nullcontext()
         if metal:
             import qwen_metal
 
             projected = qwen_metal.install(model.layers)
+            convolution = qwen_metal.CausalConv1d()
         lookahead = min(6, n_layers)
 
         def load_layer(i: int):
             prefix = f"{text_mod.PREFIX}layers.{i}."
-            by_file: dict[Path, list[str]] = {}
+            by_file: dict[tuple[Path, str], list[str]] = {}
             for k in layer_keys[i]:
-                by_file.setdefault(weights.file(prefix + k), []).append(k)
+                target = (
+                    "mps" if projected is not None and k in projected[i] else device
+                )
+                by_file.setdefault((weights.file(prefix + k), target), []).append(k)
             state = {}
-            for fp, ks in by_file.items():
-                with safe_open(fp, framework="pt", device="cpu") as f:
+            for (fp, target), ks in by_file.items():
+                # Read large projections directly into their final shared Metal buffers.
+                direct = metal and target == "mps"
+                with safe_open(
+                    fp,
+                    framework="pt",
+                    device=target if direct else "cpu",
+                    backend="pread" if direct else "mmap",
+                ) as f:
                     for k in ks:
-                        target = (
-                            "mps"
-                            if projected is not None and k in projected[i]
-                            else device
-                        )
                         state[k] = f.get_tensor(prefix + k).to(
                             device=target, dtype=torch.bfloat16
                         )
@@ -208,14 +215,15 @@ def _encode_sequences_fast(
                 layer.load_state_dict(state, strict=True, assign=True)
                 ltype = cfg.layer_types[i]
                 for s_idx in range(len(hidden_list)):
-                    hidden_list[s_idx] = layer(
-                        hidden_list[s_idx],
-                        position_embeddings=pos_embs[s_idx],
-                        attention_mask=mask_maps[s_idx][ltype],
-                        position_ids=text_pos_list[s_idx],
-                        past_key_values=None,
-                        use_cache=False,
-                    )
+                    with convolution:
+                        hidden_list[s_idx] = layer(
+                            hidden_list[s_idx],
+                            position_embeddings=pos_embs[s_idx],
+                            attention_mask=mask_maps[s_idx][ltype],
+                            position_ids=text_pos_list[s_idx],
+                            past_key_values=None,
+                            use_cache=False,
+                        )
                 if device == "mps" and i % 4 == 3:
                     torch.mps.synchronize()
                 layer.to_empty(device="meta")
@@ -574,7 +582,7 @@ def parser() -> argparse.ArgumentParser:
         text.add_argument(
             "--metal-text",
             action="store_true",
-            help="use Metal BF16 projections with the pinned CPU reduction order",
+            help="run the BF16 Qwen projections and causal convolutions on Metal in the pinned CPU reduction order",
         )
         text.add_argument(
             "--mps-text",

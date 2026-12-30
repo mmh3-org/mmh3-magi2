@@ -128,7 +128,7 @@ pub struct Generate {
     /// Encode the prompt on the GPU with PyTorch MPS. The resulting text features can differ.
     #[arg(long)]
     mps_text: bool,
-    /// Run Qwen's large BF16 projections on Metal with the pinned CPU reduction order.
+    /// Run the BF16 Qwen projections and causal convolutions on Metal in the pinned CPU reduction order.
     #[arg(long, conflicts_with = "mps_text")]
     metal_text: bool,
     /// Experimental half-resolution sampler and Preview Refiner. Motion and detail can degrade.

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.nn.functional as F
@@ -65,15 +65,104 @@ class ProjectionTests(unittest.TestCase):
             qwen_metal.install(layers)
             for layer in layers:
                 op = layer[0]
+                op.shader = Mock(wraps=op.shader)
                 n, k = op.weight.shape
                 with self.subTest(n=n, k=k):
                     weight = torch.randn((n, k), dtype=torch.bfloat16, generator=g)
-                    x = torch.randn((1, 9, k), dtype=torch.bfloat16, generator=g)
                     op.load_state_dict({"weight": weight.to("mps")}, assign=True)
-                    torch.testing.assert_close(
-                        op(x), F.linear(x, weight), rtol=0, atol=0
-                    )
+                    lengths = (9, 65) if n != 1024 else (9, 63, 64, 65, 512, 513)
+                    for rows in lengths:
+                        with self.subTest(rows=rows):
+                            x = torch.randn(
+                                (1, rows, k), dtype=torch.bfloat16, generator=g
+                            )
+                            expected = F.linear(x, weight).view(torch.int16)
+                            self.assertTrue(
+                                torch.equal(op(x).view(torch.int16), expected)
+                            )
+                            packed = 64 <= rows <= 512
+                            self.assertEqual(
+                                op.shader.qwen_pack.call_count, 2 if packed else 0
+                            )
+                            self.assertEqual(
+                                op.shader.qwen_partials.call_count, int(packed)
+                            )
+                            self.assertEqual(
+                                op.shader.qwen_reduce.call_count, int(packed)
+                            )
+                            self.assertEqual(
+                                op.shader.qwen_bf16.call_count, int(not packed)
+                            )
+                            op.shader.reset_mock()
                     op.to_empty(device="meta")
+
+    def test_qwen_convolution_defers_other_cpu_calls(self):
+        x = torch.arange(32, dtype=torch.float32).reshape(1, 4, 8)
+        w = torch.ones((4, 1, 4))
+        cpu = F.conv1d(x, weight=w, bias=None, padding=3, groups=4)
+        with patch.object(torch.mps, "compile_shader") as compile_shader:
+            with qwen_metal.CausalConv1d():
+                self.assertTrue(
+                    torch.equal(
+                        F.conv1d(x, weight=w, bias=None, padding=3, groups=4), cpu
+                    )
+                )
+            x = torch.ones((1, 10240, 1), dtype=torch.bfloat16, requires_grad=True)
+            w = torch.ones((10240, 1, 4), dtype=torch.bfloat16)
+            with qwen_metal.CausalConv1d():
+                out = F.conv1d(x, weight=w, bias=None, padding=3, groups=10240)
+            self.assertTrue(out.requires_grad)
+            compile_shader.return_value.qwen_causal.assert_not_called()
+
+    @torch.inference_mode()
+    def test_qwen_convolution_defers_tensor_overrides_and_sparse_layouts(self):
+        class CustomTensor(torch.Tensor):
+            pass
+
+        x = torch.ones((1, 10240, 1), dtype=torch.bfloat16)
+        w = torch.ones((10240, 1, 4), dtype=torch.bfloat16)
+        with patch.object(torch.mps, "compile_shader") as compile_shader:
+            mode = qwen_metal.CausalConv1d()
+            for features, weight in (
+                (x.as_subclass(CustomTensor), w),
+                (x, w.as_subclass(CustomTensor)),
+                (x.to_sparse(), w),
+                (x, w.to_sparse()),
+            ):
+                with patch.object(torch, "conv1d") as fallback:
+                    kwargs = dict(weight=weight, bias=None, padding=3, groups=10240)
+                    result = mode.__torch_function__(fallback, (), (features,), kwargs)
+                    fallback.assert_called_once_with(features, **kwargs)
+                    self.assertIs(result, fallback.return_value)
+            compile_shader.return_value.qwen_causal.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_qwen_causal_output_includes_both_padded_ends(self):
+        g = torch.Generator().manual_seed(67)
+        convolution = qwen_metal.CausalConv1d()
+        convolution.shader = Mock(wraps=convolution.shader)
+        w = torch.randn((10240, 1, 4), dtype=torch.bfloat16, generator=g)
+        w[0, 0] = torch.tensor([2**24, 1, 1, -(2**24)], dtype=torch.bfloat16)
+        with torch.inference_mode():
+            for rows in (1, 3, 9, 330):
+                with self.subTest(rows=rows):
+                    x = torch.randn(
+                        (1, rows, 10240), dtype=torch.bfloat16, generator=g
+                    ).transpose(1, 2)
+                    x[0, 0].fill_(1)
+                    expected = F.conv1d(x, weight=w, bias=None, padding=3, groups=10240)
+                    with convolution:
+                        actual = F.conv1d(
+                            x, weight=w, bias=None, padding=3, groups=10240
+                        )
+                    convolution.shader.qwen_causal.assert_called_once()
+                    convolution.shader.qwen_causal.reset_mock()
+                    self.assertEqual(actual.shape, (1, 10240, rows + 3))
+                    self.assertTrue(
+                        torch.equal(
+                            actual.view(torch.int16), expected.view(torch.int16)
+                        )
+                    )
 
 
 class NoiseTests(unittest.TestCase):
@@ -283,7 +372,7 @@ class BridgeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "BF16"):
                 bridge._encode_sequences_fast(text, self.models, [], "cpu", metal=True)
 
-    def test_metal_projections_leave_the_other_text_operations_on_cpu(self):
+    def test_metal_text_keeps_the_encoder_on_cpu(self):
         features = torch.ones(1, 5120, dtype=torch.bfloat16)
         with (
             patch.object(torch.backends.mps, "is_available", return_value=True),
