@@ -1,5 +1,9 @@
 #![allow(unsafe_code)]
 
+mod gqa;
+pub(super) mod projections;
+pub(super) use gqa::{MAX_ROWS as MAX_ATTENTION_ROWS, full_gqa};
+
 use anyhow::{Context, Result, ensure};
 use mlx_rs::{
     Array, Dtype,
@@ -248,17 +252,17 @@ const MAGI2_RMS_SRC: &str = r#"
     if (lane == 0) partials[tid >> 5] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const float norm = metal::precise::rsqrt(simd_sum(partials[lane]) / float(width) + 1e-6f);
+#if MAGI_WEIGHTED
     _Pragma("clang loop unroll(full)") for (uint b = 0; b < MAGI_BLOCKS; ++b) {
         if (tid * 4 + b * 4096 >= width) continue;
         const size_t offset = base + b * 4096;
         const float4 values = float4(*(const device bfloat4*)(x + offset)) * norm;
-#if MAGI_WEIGHTED
         const float4 scale = *(const device float4*)(weight + tid * 4 + b * 4096);
         *(device bfloat4*)(out + offset) = bfloat4(values * scale);
-#else
-        *(device float4*)(out + offset) = values;
-#endif
     }
+#else
+    if (tid == 0) out[row] = norm;
+#endif
 "#;
 
 fn rms_kernel(name: &str, inputs: &[&str], weighted: bool) -> MetalKernel {
@@ -286,7 +290,13 @@ thread_local! {
     static STREAM_RMS: MetalKernel = rms_kernel("magi2_stream_rms", &["x"], false);
 }
 
-pub(super) fn magi_rms(x: &Array, weight: Option<&Array>) -> Result<Array> {
+pub(super) fn branch_rms(x: &Array, weight: &Array) -> Result<Array> {
+    normalise(x, Some(weight))
+}
+pub(super) fn stream_gain(x: &Array) -> Result<Array> {
+    normalise(x, None)
+}
+fn normalise(x: &Array, weight: Option<&Array>) -> Result<Array> {
     let [rows, width] = *x.shape() else {
         anyhow::bail!("expected a matrix for MAGI-2 RMS normalisation");
     };
@@ -295,7 +305,7 @@ pub(super) fn magi_rms(x: &Array, weight: Option<&Array>) -> Result<Array> {
         kernel.apply(
             inputs,
             &[MetalKernelOutput {
-                shape: vec![rows, width],
+                shape: vec![rows, if weight.is_some() { width } else { 1 }],
                 dtype,
             }],
             (1024, rows, 1),
@@ -1699,6 +1709,69 @@ pub(super) fn route_top_eight(logits: &Array, bias: &Array) -> Result<(Array, Ar
     Ok((values.next().unwrap(), values.next().unwrap()))
 }
 
+const RESTORE_SIXTEEN: &str = r#"
+    uint col = thread_position_in_grid.x * 4;
+    uint row = thread_position_in_grid.y;
+    const device bfloat* base[16] = {b0, b1, b2,  b3,  b4,  b5,  b6,  b7,
+                                     b8, b9, b10, b11, b12, b13, b14, b15};
+    float4 acc = float4(0.0f);
+    _Pragma("clang loop unroll_count(2)")
+    for (uint k = 0; k < 8; ++k) {
+        const uint pos = row * 8 + k;
+        const uint index = restore[pos];
+        uint bank = index >= starts[8] ? 8 : 0;
+        bank += index >= starts[bank + 4] ? 4 : 0;
+        bank += index >= starts[bank + 2] ? 2 : 0;
+        bank += index >= starts[bank + 1] ? 1 : 0;
+        const size_t offset = size_t(index - starts[bank]) * 512 + col;
+        bfloat4 v = *(const device bfloat4*)(base[bank] + offset);
+        volatile float4 term = float4(v) * probs[pos];
+        acc += term;
+    }
+    *(device bfloat4*)(out + size_t(row) * 512 + col) = bfloat4(acc);
+"#;
+thread_local! {
+    static MIX_SIXTEEN: MetalKernel = MetalKernel::new("magi2_mix_16_banks",
+        &["b0","b1","b2","b3","b4","b5","b6","b7","b8","b9","b10","b11","b12","b13","b14","b15","starts","restore","probs"],&["out"],RESTORE_SIXTEEN,
+        MetalKernelOptions{header:String::new(),ensure_row_contiguous:true,atomic_outputs:false}).expect("MAGI-2 mixture");
+}
+pub(super) fn mix_sixteen(parts: &[Array], restore: &Array, probs: &Array) -> Result<Array> {
+    let [t, 8] = *restore.shape() else {
+        anyhow::bail!("expected eight expert indices per token")
+    };
+    ensure!(parts.len() == 16 && t > 0 && probs.shape() == restore.shape());
+    ensure!(restore.dtype() == Dtype::Uint32 && probs.dtype() == Dtype::Float32);
+    let mut starts = [0u32; 16];
+    let mut end = 0;
+    for (offset, part) in starts.iter_mut().zip(parts) {
+        let [rows, 512] = *part.shape() else {
+            anyhow::bail!("expected 512 expert outputs")
+        };
+        ensure!(rows > 0 && part.dtype() == Dtype::Bfloat16);
+        *offset = end;
+        end = end
+            .checked_add(rows as u32)
+            .context("expert row overflow")?;
+    }
+    ensure!(end as usize == restore.size());
+    let starts = Array::from_slice(&starts, &[16]);
+    let mut inputs: Vec<_> = parts.iter().collect();
+    inputs.extend([&starts, restore, probs]);
+    let mut out = MIX_SIXTEEN.with(|kernel| unsafe {
+        kernel.apply(
+            &inputs,
+            &[MetalKernelOutput {
+                shape: vec![t, 512],
+                dtype: Dtype::Bfloat16,
+            }],
+            (128, t, 1),
+            (128, 1, 1),
+            MetalKernelApplyOptions::default(),
+        )
+    })?;
+    Ok(out.remove(0))
+}
+
 pub fn fused_moe_restore_mix(
     chunks: &Array,
     restore: &Array,
@@ -2198,6 +2271,136 @@ pub fn mpp_attn_i8qk_gqa8_gated(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture(shape: &[i32], seed: u64) -> Array {
+        let mut state = seed;
+        let values: Vec<f32> = (0..shape.iter().product::<i32>())
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as i32 as f32 / i32::MAX as f32
+            })
+            .collect();
+        Array::from_slice(&values, shape)
+    }
+
+    fn exact(actual: &Array, expected: &Array) -> Result<()> {
+        assert_eq!(actual.shape(), expected.shape());
+        assert_eq!(actual.dtype(), expected.dtype());
+        let mismatch = match actual.dtype() {
+            Dtype::Bfloat16 => actual.view::<u16>()?.ne(&expected.view::<u16>()?)?,
+            Dtype::Float32 => actual.view::<u32>()?.ne(&expected.view::<u32>()?)?,
+            other => panic!("unexpected output dtype {other:?}"),
+        };
+        assert_eq!(
+            mismatch.as_type::<i32>()?.sum(false)?.item_exact::<i32>(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn projections_reproduce_split_and_single_row_reductions() -> Result<()> {
+        use crate::engine::row_blocks;
+        use mlx_rs::ops::indexing::IndexOp;
+        for (k, n, counts) in [
+            (24576, 24, &[1, 2, 16, 17, 2048, 2049, 2050, 2051][..]),
+            (
+                6144,
+                64,
+                &[
+                    1, 2, 16, 352, 353, 672, 673, 1216, 1217, 2048, 2049, 2050, 2117,
+                ][..],
+            ),
+        ] {
+            let weights = fixture(&[n, k], 71).transpose()?;
+            let source = fixture(&[*counts.last().unwrap(), k], 137).as_dtype(Dtype::Bfloat16)?;
+            source.eval()?;
+            for &rows in counts {
+                let x = source.index(..rows);
+                let expected = row_blocks(rows, |range| {
+                    let raw = x.index(range).as_type::<f32>()?;
+                    let input = if n == 24 {
+                        mlx_rs::fast::rms_norm(raw, None, 1e-6)?
+                    } else {
+                        raw
+                    };
+                    Ok(input.matmul(&weights)?)
+                })?;
+                exact(&projections::gate(&x, &weights, n == 24)?, &expected)?;
+            }
+        }
+        let w = fixture(&[16, 256, 512], 63).transpose_axes(&[0, 2, 1])?;
+        for rows in [2, 16, 17, 137, 2043, 2048] {
+            let x = fixture(&[16, rows, 512], 13).as_dtype(Dtype::Bfloat16)?;
+            exact(
+                &projections::router(&x, &w)?,
+                &x.as_type::<f32>()?.matmul(&w)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn restore_from_sixteen_uneven_banks_matches_concatenation() -> Result<()> {
+        for counts in [
+            [1; 16],
+            std::array::from_fn(|i| i as i32 + 1),
+            std::array::from_fn(|i| if i == 7 { 2041 } else { 1 }),
+        ] {
+            let parts = counts
+                .into_iter()
+                .enumerate()
+                .map(|(i, n)| fixture(&[n, 512], i as u64 + 1).as_dtype(Dtype::Bfloat16))
+                .collect::<Result<Vec<_>, _>>()?;
+            let total = counts.iter().sum::<i32>() as u32;
+            let tokens = (total / 8) as i32;
+            let restore = (0..total)
+                .map(|i| (i * 79 + 13) % total)
+                .collect::<Vec<_>>();
+            let restore = Array::from_slice(&restore, &[tokens, 8]);
+            let weights = fixture(&[tokens, 8], 17);
+            let expected = fused_moe_restore_mix(
+                &mlx_rs::ops::concatenate(&parts, 0)?,
+                &restore,
+                &weights,
+                true,
+            )?;
+            exact(&mix_sixteen(&parts, &restore, &weights)?, &expected)?;
+            let short = Array::from_slice(&[0u32; 8], &[1, 8]);
+            assert!(mix_sixteen(&parts, &short, &fixture(&[1, 8], 17)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn gated_attention_matches_full_and_partial_key_blocks() -> Result<()> {
+        let sinks = fixture(&[64], 413).as_dtype(Dtype::Bfloat16)?;
+        for rows in [9, 31, 32, 33, 63, 64, 65, 267, 515] {
+            let q = fixture(&[1, 64, rows, 128], 7).as_dtype(Dtype::Bfloat16)?;
+            let k = fixture(&[1, 8, rows, 128], 31).as_dtype(Dtype::Bfloat16)?;
+            let v = fixture(&[1, rows, 8, 128], 79)
+                .as_dtype(Dtype::Bfloat16)?
+                .transpose_axes(&[0, 2, 1, 3])?;
+            let gates = mlx_rs::ops::sigmoid(fixture(&[rows, 64], 123))?;
+            let y = mlx_rs::fast::scaled_dot_product_attention(
+                &q,
+                &k,
+                &v,
+                128f32.sqrt().recip(),
+                None,
+                &sinks,
+            )?;
+            let expected = fused_attn_gate_transpose(&y, &gates)?;
+            exact(&full_gqa(&q, &k, &v, &sinks, &gates)?, &expected)?;
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "uses the local Metal device"]
     fn attention_key_scales_follow_unpadded_token_strides() -> Result<()> {

@@ -129,6 +129,8 @@ This combination of the original base model and Preview Refiner is experimental.
 - Rust runs 40 joint video and audio transformer layers. Attention uses 64 query heads, eight key/value heads, rotary positions and sink logits. Each routed layer selects eight out of 256 experts for each of 16 router heads.
 - The signed path reads expert windows into shared Metal buffers. Up to eight readers fill slots in parallel. The GPU consumes windows in order before the readers may reuse the slots. On macOS the sampler requests `F_NOCACHE` for streamed weights. The reader matches the file and buffer offsets within a 16 KiB page and reads partial pages separately. If a packed tensor begins between 32-bit words, it falls back to ordinary reads.
 - The BF16 expert kernel handles up to 32 rows per tile. It expands four signed INT4 codes per halfword, rounds the channel scale to BF16 and accumulates in FP32. It fuses the gated activation into the first projection. Small final batches that used MLX vector maths in the original ordering still take the vector path, even when a storage window cuts through one.
+- The M5 kernels combine full attention with its output gate for 64 query heads of width 128 sharing eight key and value heads. They keep the attention sinks and round to BF16 before applying the gate. When a routing head produces 16 output buffers, the mixer reads those buffers directly using the original restore indices.
+- The stream and gate projections use the pinned MLX FP32 reduction order. For each block of up to 2,048 rows they preserve the split along the input dimension and send a one-row remainder back to MLX. The kernels depend on the M5 SIMD matrix layout and on `MLX_ENABLE_TF32=0`, set by both Nix packages and the development shell.
 - Residual streams and rotary normalisation use FP32 intermediates. Row blocks limit temporary memory and attention spans the full sequence. The decoder runs Turbo-VAED and EAR VAE in a separate process. The Metal decoder reads the twofold nearest-neighbour upsample directly inside the spatial convolution. It preserves the CPU order of FP32 multiply-adds. FFmpeg writes H.264 and stereo AAC.
 
 For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-ConvRot" --input conditions.safetensors --out latents.safetensors` skips Python. Use the same clip options as the input. Both files use contiguous F32 tensors.
@@ -148,17 +150,17 @@ For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-Con
 nix build .#verify-routes --no-link
 ```
 
-The optional Nix target verified 92 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
+The optional Nix target verified 103 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
 
 | Module | Verified | Properties |
 | --- | ---: | --- |
 | [routes](src/engine/routes.rs) | 29 | Both routing plans preserve every row and its restore index regardless of batch size. |
-| [tiles](src/engine/tiles.rs) | 28 | Tiles cover each expert's rows without overlap. The dense matrix kernel's band permutation is a bijection. |
+| [tiles](src/engine/tiles.rs) | 39 | Expert tiles cover every row once. The dense kernel's band permutation is a bijection. The projection sizes meet the split conditions and the four comparisons recover the original buffer and row from ordered offsets. |
 | [nibble](src/engine/nibble.rs) | 9 | For every 32-bit word and all eight positions, both the signed byte shifts and the four-lane halfword unpack agree with affine decoding. |
 | [io_plan](src/engine/io_plan.rs) | 21 | File and buffer page offsets, word alignment, read boundaries, reader capacity, slot ownership states, RAM budget arithmetic, cache boundaries, row rounding and the final projection chunk follow their specifications. |
 | [refiner_grid](src/engine/refiner_grid.rs) | 5 | Checked voxel counts respect the size limit and a successful inverse restores the input permutation. |
 
-The projection rule assumes the pinned MLX implementation and at most 256 experts per head. For example, a full chunk of 8,192 rows takes the matrix path. A short final chunk can take a vector path with different rounding. The proof checks the selection arithmetic. The behaviour of actual worker threads, GPU execution, floating-point results and video quality require separate tests.
+The expert projection rule assumes the pinned MLX implementation and at most 256 experts per head. For example, a full chunk of 8,192 rows takes the matrix path. A short final chunk can take a vector path with different rounding. The proof checks the selection arithmetic. The behaviour of actual worker threads, GPU execution, floating-point results and video quality require separate tests.
 
 ## Develop
 

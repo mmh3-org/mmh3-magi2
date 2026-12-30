@@ -27,7 +27,7 @@ use crate::{
 use int4::{RawSlotPool, Weights, has_magi2_experts};
 use layer::{Layer, Sequence};
 
-const BLOCK_ROWS: i32 = 2048;
+const BLOCK_ROWS: i32 = tiles::PROJECTION_ROWS as i32;
 
 type Kernel =
     std::cell::RefCell<Box<dyn FnMut(&[Array]) -> Result<Array, mlx_rs::error::Exception>>>;
@@ -40,10 +40,22 @@ fn pointwise(f: fn(&[Array]) -> Result<Array, mlx_rs::error::Exception>) -> Kern
 }
 
 fn row_blocks(count: i32, f: impl Fn(Range<i32>) -> Result<Array>) -> Result<Array> {
+    schedule_blocks(count, false, f)
+}
+
+fn schedule_blocks(
+    count: i32,
+    batch: bool,
+    f: impl Fn(Range<i32>) -> Result<Array>,
+) -> Result<Array> {
     let mut blocks = Vec::new();
     for start in (0..count).step_by(BLOCK_ROWS as usize) {
         let part = f(start..(start + BLOCK_ROWS).min(count))?;
-        part.eval()?;
+        // Let MLX submit a 5-second clip's independent blocks together.
+        // Bound the number of outstanding intermediates on longer sequences.
+        if !batch || count > BLOCK_ROWS * 16 {
+            part.eval()?;
+        }
         if count <= BLOCK_ROWS {
             return Ok(part);
         }

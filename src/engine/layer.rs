@@ -18,10 +18,10 @@ use super::{
     int4::{Precision, RawSlotPool, Rotation, Weights, swiglu},
     io_plan::plan_readers,
     kernels::{
-        fast_convrot, fused_attn_gate_transpose, fused_convrot_blk256_i8, fused_merge_streams,
-        fused_qkv_norm_rope, fused_qkv_norm_rope_i8, fused_sinkhorn, fused_swiglu_convrot,
-        fused_swiglu_convrot_blk256_i8, fused_update_streams, fused_v_head_f16, magi_rms,
-        mpp_attn_i8qk_gqa8_gated,
+        branch_rms, fast_convrot, fused_attn_gate_transpose, fused_convrot_blk256_i8,
+        fused_merge_streams, fused_qkv_norm_rope, fused_qkv_norm_rope_i8, fused_sinkhorn,
+        fused_swiglu_convrot, fused_swiglu_convrot_blk256_i8, fused_update_streams,
+        fused_v_head_f16, mpp_attn_i8qk_gqa8_gated,
     },
     moe::PrefetchStream,
     row_blocks,
@@ -194,7 +194,7 @@ impl Layer<'_> {
                 && dtype == Dtype::Bfloat16
                 && part.dtype() == Dtype::Bfloat16
             {
-                return magi_rms(&part, Some(&weight));
+                return branch_rms(&part, &weight);
             }
             let input = if wide { part.as_type::<f32>()? } else { part };
             Ok(fast::rms_norm(&input, Some(&weight), 1e-6)?.as_dtype(dtype)?)
@@ -212,15 +212,15 @@ impl Layer<'_> {
         self.seq.grouped(x, self.groups(), |part, i| {
             let matrix = w.index(i as i32).transpose()?;
             if wide {
+                if !self.seq.original
+                    && part.dtype() == Dtype::Bfloat16
+                    && part.shape()[0] > 0
+                    && matrix.shape() == (if norm { [24576, 24] } else { [6144, 64] })
+                {
+                    return super::kernels::projections::gate(&part, &matrix, norm);
+                }
                 return row_blocks(part.shape()[0], |range| {
                     let rows = part.index(range);
-                    if norm
-                        && !self.seq.original
-                        && rows.shape()[1] == 24576
-                        && rows.dtype() == Dtype::Bfloat16
-                    {
-                        return Ok(magi_rms(&rows, None)?.matmul(&matrix)?);
-                    }
                     let rows = rows.as_type::<f32>()?;
                     let input = if norm {
                         fast::rms_norm(rows, None, 1e-6)?
@@ -246,7 +246,9 @@ impl Layer<'_> {
                     .cache
                     .matrix(&self.weights, key, i * out..(i + 1) * out)?;
                 let value = matrix.forward(&rot.apply(&part)?, None)?;
-                value.eval()?;
+                if self.seq.original {
+                    value.eval()?;
+                }
                 Ok(value)
             });
         }
@@ -386,24 +388,34 @@ impl Layer<'_> {
                     (layout(query)?, layout(key)?, layout(kv_v)?)
                 };
             let sinks = self.cache.bf16(&self.weights, "attention.sinks")?;
-            let mixed = fast::scaled_dot_product_attention(
-                query,
-                key,
-                val,
-                (d as f32).sqrt().recip(),
-                None,
-                &sinks,
-            )?;
-            if !self.seq.original && d == 128 {
-                fused_attn_gate_transpose(&mixed, &gate)?
+            if !self.seq.original
+                && !self.seq.precision.is_w4a8()
+                && (9..=super::kernels::MAX_ATTENTION_ROWS).contains(&t_len)
+                && d == 128
+                && a.query_heads == 64
+                && a.kv_heads == 8
+            {
+                super::kernels::full_gqa(&query, &key, &val, &sinks, &gate)?
             } else {
-                mixed
-                    .index(0)
-                    .transpose_axes(&[1, 0, 2])?
-                    .as_type::<f32>()?
-                    .multiply(gate.expand_dims(-1)?)?
-                    .reshape(&[-1, q])?
-                    .as_dtype(Dtype::Bfloat16)?
+                let mixed = fast::scaled_dot_product_attention(
+                    query,
+                    key,
+                    val,
+                    (d as f32).sqrt().recip(),
+                    None,
+                    &sinks,
+                )?;
+                if !self.seq.original && d == 128 {
+                    fused_attn_gate_transpose(&mixed, &gate)?
+                } else {
+                    mixed
+                        .index(0)
+                        .transpose_axes(&[1, 0, 2])?
+                        .as_type::<f32>()?
+                        .multiply(gate.expand_dims(-1)?)?
+                        .reshape(&[-1, q])?
+                        .as_dtype(Dtype::Bfloat16)?
+                }
             }
         };
         self.linear("attention.linear_proj", &out, self.groups(), a.hidden)
@@ -429,7 +441,7 @@ impl Layer<'_> {
                 &format!("mlp.{prefix}down_proj"),
                 i * width..(i + 1) * width,
             )?;
-            row_blocks(part.shape()[0], |range| {
+            super::schedule_blocks(part.shape()[0], !self.seq.original, |range| {
                 let rows = part.index(range);
                 let pair = up.forward(&rot.apply(&rows)?, None)?;
                 down.forward(&rot.apply(&swiglu(&pair)?)?, None)
@@ -552,7 +564,9 @@ impl Layer<'_> {
             let split = self.project("mlp.split_linear", &x)?;
             let routed = self.experts(&split, prefetch)?;
             let merged = self.project("mlp.merge_linear", &routed)?;
-            merged.eval()?;
+            if self.seq.original {
+                merged.eval()?;
+            }
             let shared = self.reference_ff(rot, "shared_", &x, 1, self.arch.expert_hidden)?;
             let specific = self.reference_ff(rot, "modality_", &x, 3, self.arch.expert_hidden)?;
             return Ok(merged.add(shared.add(specific)?)?);
@@ -797,7 +811,12 @@ mod tests {
         for width in [6144, 24576] {
             let data = sample(&[37, width]).as_dtype(Dtype::Bfloat16)?;
             let scale = (width == 6144).then(|| sample(&[width]));
-            let actual = magi_rms(&data, scale.as_ref())?;
+            let actual = if let Some(w) = &scale {
+                branch_rms(&data, w)?
+            } else {
+                data.as_type::<f32>()?
+                    .multiply(super::super::kernels::stream_gain(&data)?)?
+            };
             let expected = fast::rms_norm(data.as_type::<f32>()?, scale.as_ref(), 1e-6)?
                 .as_dtype(actual.dtype())?;
             assert_eq!(

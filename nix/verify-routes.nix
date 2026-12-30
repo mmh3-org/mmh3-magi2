@@ -57,7 +57,7 @@ runCommand "magi2-verify-routes"
     verify_crate magi2_routes ${source}/routes.rs routes.json \
       buckets dispatch dispatch_windows group_bounds routing_is_lossless batch_size_preserves_restore
     verify_crate magi2_tiles ${source}/tiles.rs tiles.json \
-      plan_tiles band_swizzle band_unswizzle band_swizzle_is_bijection
+      plan_tiles band_swizzle band_unswizzle band_swizzle_is_bijection projection_matrix_rows gate_partitions stream_projection_splits narrow_bank restore_bank_matches_concatenation
     verify_crate magi2_nibble ${source}/nibble.rs nibble.json \
       direct_signed_nibble signed_nibble_matches_xor_affine halfword_nibble_matches_xor_affine
     verify_crate magi2_io_plan ${source}/io_plan.rs io_plan.json \

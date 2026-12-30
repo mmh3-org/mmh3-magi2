@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::Result;
 use mlx_rs::{
-    Array,
+    Array, Dtype,
     ops::{self, indexing::IndexOp},
 };
 
@@ -140,9 +140,19 @@ fn route_batched(
     k: i32,
     streamed: bool,
 ) -> Result<(Array, Array)> {
-    let logits = x
-        .matmul(router.transpose_axes(&[0, 2, 1])?)?
-        .as_type::<f32>()?;
+    let matrix = router.transpose_axes(&[0, 2, 1])?;
+    let logits = if streamed
+        && matches!(x.shape(),[16,t,512] if *t>1)
+        && matrix.shape() == [16, 512, 256]
+        && x.dtype() == Dtype::Bfloat16
+        && matrix.dtype() == Dtype::Float32
+    {
+        super::kernels::projections::router(x, &matrix)?
+    } else {
+        x.as_dtype(router.dtype())?
+            .matmul(&matrix)?
+            .as_type::<f32>()?
+    };
     let (ids, selected) = if streamed && k == 8 && logits.shape()[2] == 256 {
         super::kernels::route_top_eight(&logits, bias)?
     } else {
@@ -260,13 +270,21 @@ impl Experts<'_> {
             }
 
             let restore = Array::from_slice(&plan.restore, &[rows.shape()[0], k as i32]);
-            let flat_chunks = if chunks.len() == 1 {
-                chunks.pop().unwrap()
+            let mixed = if !self.precision.is_w4a8()
+                && chunks.len() == 16
+                && a.expert_dim == 512
+                && k == 8
+            {
+                super::kernels::mix_sixteen(&chunks, &restore, &probs)?
             } else {
-                ops::concatenate(&chunks, 0)?
+                let flat_chunks = if chunks.len() == 1 {
+                    chunks.pop().unwrap()
+                } else {
+                    ops::concatenate(&chunks, 0)?
+                };
+
+                fused_moe_restore_mix(&flat_chunks, &restore, &probs, !self.precision.is_w4a8())?
             };
-            let mixed =
-                fused_moe_restore_mix(&flat_chunks, &restore, &probs, !self.precision.is_w4a8())?;
             mlx_rs::transforms::async_eval([&mixed])?;
             outputs.push(mixed);
         }
@@ -448,19 +466,8 @@ impl Experts<'_> {
             .reshape(&[-1, heads, d])?
             .transpose_axes(&[1, 0, 2])?
             .contiguous()?;
-        let route_input = if self.precision.is_w4a8() {
-            xh.clone()
-        } else {
-            xh.as_type::<f32>()?
-        };
-        let (all_ids, all_probs) = route_batched(
-            &route_input,
-            &router,
-            &bias,
-            a.top_k as i32,
-            prefetch.is_some(),
-        )?;
-        drop(route_input);
+        let (all_ids, all_probs) =
+            route_batched(&xh, &router, &bias, a.top_k as i32, prefetch.is_some())?;
         all_ids.eval()?;
         let ids_slice = all_ids.try_as_slice::<u32>()?;
         let per_head_ids = ids_slice.len() / a.heads;

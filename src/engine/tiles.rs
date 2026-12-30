@@ -397,3 +397,212 @@ mod tests {
         }
     }
 }
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PROJECTION_ROWS: usize = 2048;
+
+#[cfg_attr(verus_keep_ghost, verus_spec(matrix =>
+    ensures
+        matrix <= rows,
+        matrix % 2048 != 1,
+        rows % 2048 == 1 ==> matrix + 1 == rows,
+        rows % 2048 != 1 ==> matrix == rows,
+))]
+pub(crate) const fn projection_matrix_rows(rows: usize) -> usize {
+    if rows % PROJECTION_ROWS == 1 {
+        rows - 1
+    } else {
+        rows
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    // MLX selects split K with 16-wide blocks before using 32-wide
+    // blocks to choose the number of partitions for an unbatched FP32 product.
+    spec fn takes_split_k(m: int, n: int, k: int) -> bool {
+        &&& 2 <= m && 2 <= n
+        &&& ((m + 15) / 16) * ((n + 15) / 16) <= 1024
+        &&& k / 16 >= 8
+        &&& k >= m && k >= n
+    }
+
+    proof fn projection_dispatch(rows: int)
+        requires
+            2 <= rows <= PROJECTION_ROWS,
+        ensures
+            takes_split_k(rows, 24, 24576),
+            takes_split_k(rows, 64, 6144),
+            ((rows + 31) / 32) * ((64int + 31) / 32) == 2 * ((rows + 31) / 32),
+            (6144int / 16) / (2 * ((rows + 31) / 32)) == 192int / ((rows + 31) / 32),
+    {
+        let groups = (rows + 15) / 16;
+        assert(1 <= groups <= 128);
+        assert((64int + 15) / 16 == 4);
+        assert((24int + 15) / 16 == 2);
+        assert(groups * 4 <= 1024);
+        assert(groups * 2 <= 1024);
+        assert(takes_split_k(rows, 64, 6144));
+        assert(takes_split_k(rows, 24, 24576));
+        let blocks = (rows + 31) / 32;
+        assert(1 <= blocks <= 64);
+        assert((6144int / 16) == 384);
+        assert(384int / (2 * blocks) == 192int / blocks) by (nonlinear_arith)
+            requires 1 <= blocks <= 64;
+    }
+
+    // The pinned non-TF32 split-K rule rounds this quotient up to a power of
+    // two, capped at 32. Its single-row matrix-vector path is separate.
+    proof fn stream_projection_splits(rows: int)
+        requires
+            2 <= rows <= PROJECTION_ROWS,
+        ensures
+            (24576int / 16) / (((rows + 31) / 32) * ((24int + 31) / 32)) > 16,
+            32int * 768 == 24576,
+    {
+        let blocks = (rows + 31) / 32;
+        assert(1 <= blocks <= 64);
+        assert((24576int / 16) == 1536);
+        assert(((24int + 31) / 32) == 1);
+        assert((((rows + 31) / 32) * ((24int + 31) / 32)) == blocks);
+        assert(1536int / blocks > 16) by (nonlinear_arith)
+            requires 1 <= blocks <= 64;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(parts =>
+    ensures
+        parts == 4 || parts == 8 || parts == 16 || parts == 32,
+        2 <= rows <= 2048 ==> (parts == 32 || parts >= 192int / (((rows as int) + 31) / 32)),
+        2 <= rows <= 2048 ==> (parts as int) / 2 < 192int / (((rows as int) + 31) / 32),
+))]
+pub(crate) const fn gate_partitions(rows: usize) -> usize {
+    if rows == 0 || rows > PROJECTION_ROWS {
+        return 4;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let den = ((rows as int) + 31) / 32;
+        assert(1 <= den <= 64);
+        assert(192int / den >= 3) by (nonlinear_arith)
+            requires 1 <= den <= 64;
+    }
+    let blocks = (rows - 1) / 32 + 1;
+    let ratio = 192 / blocks;
+    if ratio > 16 {
+        32
+    } else if ratio > 8 {
+        16
+    } else if ratio > 4 {
+        8
+    } else {
+        4
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn half(starts: Seq<int>, row: int, low: int, stride: int) -> int {
+        if row >= starts[low + stride] { low + stride } else { low }
+    }
+
+    spec fn contains_row(starts: Seq<int>, row: int, low: int, span: int) -> bool {
+        &&& 0 <= low
+        &&& low + span <= 16
+        &&& starts[low] <= row
+        &&& low + span < 16 ==> row < starts[low + span]
+    }
+
+    proof fn narrow_bank(starts: Seq<int>, row: int, low: int, stride: int)
+        requires
+            starts.len() == 16,
+            stride > 0,
+            contains_row(starts, row, low, 2 * stride),
+        ensures
+            0 <= low + stride < 16,
+            contains_row(starts, row, half(starts, row, low, stride), stride),
+    {}
+
+    spec fn bank_for_row(starts: Seq<int>, row: int) -> int {
+        let a = half(starts, row, 0, 8);
+        let b = half(starts, row, a, 4);
+        let c = half(starts, row, b, 2);
+        half(starts, row, c, 1)
+    }
+
+    // The 16 buffers represent one logical concatenation. The four comparisons
+    // must select an in-bounds row with exactly the original global index.
+    proof fn restore_bank_matches_concatenation(starts: Seq<int>, total: int, row: int)
+        requires
+            starts.len() == 16,
+            starts[0] == 0,
+            0 <= row < total,
+        ensures ({
+            let bank = bank_for_row(starts, row);
+            let local = row - starts[bank];
+            let end = if bank == 15 { total } else { starts[bank + 1] };
+            &&& 0 <= bank < 16
+            &&& 0 <= local < end - starts[bank]
+            &&& starts[bank] + local == row
+        }),
+    {
+        let a = half(starts, row, 0, 8);
+        let b = half(starts, row, a, 4);
+        let c = half(starts, row, b, 2);
+        narrow_bank(starts, row, 0, 8);
+        narrow_bank(starts, row, a, 4);
+        narrow_bank(starts, row, b, 2);
+        narrow_bank(starts, row, c, 1);
+    }
+
+    proof fn restore_bank_recovers_source(
+        starts: Seq<int>, total: int, source: int, row: int,
+    )
+        requires
+            starts.len() == 16,
+            starts[0] == 0,
+            starts[15] < total,
+            forall|i: int, j: int| 0 <= i <= j < 16 ==> starts[i] <= starts[j],
+            0 <= source < 16,
+            0 <= row < total,
+            starts[source] <= row,
+            source < 15 ==> row < starts[source + 1],
+        ensures
+            bank_for_row(starts, row) == source,
+    {
+        restore_bank_matches_concatenation(starts, total, row);
+        let bank = bank_for_row(starts, row);
+        if bank < source {
+            assert(starts[bank + 1] <= starts[source]);
+        }
+        if source < bank {
+            assert(starts[source + 1] <= starts[bank]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::{PROJECTION_ROWS, gate_partitions, projection_matrix_rows};
+
+    #[test]
+    fn split_k_matches_the_pinned_mlx_rule_at_every_tail() {
+        for rows in 2..=PROJECTION_ROWS {
+            let group_count = rows.div_ceil(32) * 64_usize.div_ceil(32);
+            let ratio = (6144 / 16) / group_count;
+            assert_eq!(
+                gate_partitions(rows),
+                ratio.next_power_of_two().clamp(2, 32)
+            );
+            assert_eq!(
+                projection_matrix_rows(rows + PROJECTION_ROWS),
+                rows + PROJECTION_ROWS
+            );
+        }
+        for m in [0, PROJECTION_ROWS, 2 * PROJECTION_ROWS] {
+            assert_eq!(projection_matrix_rows(m), m);
+            assert_eq!(projection_matrix_rows(m + 1), m);
+            assert_eq!(projection_matrix_rows(m + 2), m + 2);
+        }
+    }
+}
