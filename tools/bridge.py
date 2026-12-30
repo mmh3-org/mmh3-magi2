@@ -212,7 +212,11 @@ def decode(args: argparse.Namespace) -> None:
     # Audio first: its waveform is small, whereas the decoded frames are not.
     sound = media.decode_audio(ear, stats, latents["audio"], "cpu")
     frames = media.decode_video(
-        turbo, latents["video"], args.fps, "cpu", tile_size=args.tile_size
+        turbo,
+        latents["video"],
+        args.fps,
+        "mps" if args.mps_decode else "cpu",
+        tile_size=args.tile_size,
     )
     mux(args.out, frames, sound["waveform"][0], args.fps)
 
@@ -231,6 +235,11 @@ def parser() -> argparse.ArgumentParser:
             "--models", type=Path, required=True, help="model root directory"
         )
         sub.add_argument("--out", type=Path, required=True)
+        sub.add_argument(
+            "--mps-decode",
+            action="store_true",
+            help="use PyTorch MPS for video decoding",
+        )
         return sub
 
     sub = command("prepare", prepare)
@@ -267,6 +276,13 @@ def main(argv: list[str] | None = None) -> int:
     # The backend checkout may be read-only reference code.
     sys.dont_write_bytecode = True
     try:
+        if args.mps_decode:
+            import torch
+
+            if not torch.backends.mps.is_available():
+                raise RuntimeError(
+                    "--mps-decode requires an available PyTorch MPS device"
+                )
         args.run(args)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"bridge {args.command}: {error}", file=sys.stderr)

@@ -125,3 +125,23 @@ fn sampling_never_clobbers_an_existing_file_or_starts_an_invalid_job() {
         assert!(String::from_utf8_lossy(&result.stderr).contains("multiples of 16"));
     }
 }
+
+#[test]
+fn fast_is_an_explicit_ten_step_alternative() {
+    let base = plan(&[]);
+    let quick = plan(&["--fast"]);
+    assert_eq!(quick["fast"], true);
+    assert!(base.get("fast").is_none());
+    assert_eq!(quick["steps"], 10);
+    assert_eq!(
+        quick["uncached_bytes_for_all_steps"],
+        10 * 244_853_249_152u64
+    );
+    for key in ["frames", "audio_tokens", "video_grid", "experts_per_batch"] {
+        assert_eq!(base[key], quick[key]);
+    }
+    assert_eq!(plan(&["--steps", "10"])["steps"], 10);
+    for flag in ["10", "16", "0"] {
+        assert!(!magi(&["plan", "--fast", "--steps", flag]).status.success());
+    }
+}

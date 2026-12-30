@@ -115,19 +115,32 @@ def sample(root, net, conditioned):
         refs=proxy.References(),
         device="cpu",
     )
-    schedule = torch.linspace(1, 0, 3)
-    vt, at = (s * schedule / (1 + (s - 1) * schedule) for s in (7, 3))
-    for i in range(2):
-        times = vt[i].repeat(grid[0])
-        if conditioned:
-            times[0] = 0
-            video[:, :1].copy_(first)
-        v, a = seq.forward(net, video, times, audio, float(at[i]))
-        video.sub_(v * (vt[i] - vt[i + 1]))
-        audio.sub_(a * (at[i] - at[i + 1]))
-        if conditioned:
-            video[:, :1].copy_(first)
-    save_file(dict(video=video, audio=audio), root / f"{name}-reference.safetensors")
+    for steps, exponent, suffix in [(2, 1.0, ""), (10, 1.25, "-fast")]:
+        video = tensors["video"].clone()
+        audio = tensors["audio"].clone()
+        clock = torch.linspace(1, 0, steps + 1, dtype=torch.float64).pow(exponent)
+        vt, at = (s * clock / (1 + (s - 1) * clock) for s in (7, 3))
+        previous = None
+        for i in range(steps):
+            times = vt[i].float().repeat(grid[0])
+            if conditioned:
+                times[0] = 0
+                video[:, :1].copy_(first)
+            v, a = seq.forward(net, video, times, audio, float(at[i].float()))
+            video.sub_(v * (vt[i] - vt[i + 1]))
+            dt = at[i] - at[i + 1]
+            if previous is not None and i + 1 < steps:
+                ratio = min(1.2, float(dt / (at[i - 1] - at[i])))
+                audio.sub_((a + 0.5 * ratio * (a - previous)) * dt)
+            else:
+                audio.sub_(a * dt)
+            previous = a
+            if conditioned:
+                video[:, :1].copy_(first)
+        save_file(
+            dict(video=video, audio=audio),
+            root / f"{name}{suffix}-reference.safetensors",
+        )
 
 
 def expert(root):

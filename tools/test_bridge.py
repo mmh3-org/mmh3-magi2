@@ -136,6 +136,53 @@ class BridgeTests(unittest.TestCase):
         encode.assert_not_called()
         self.assertFalse((self.root / "cond.safetensors").exists())
 
+    def test_unavailable_mps_stops_before_prompt_encoding(self):
+        with (
+            patch.object(torch.backends.mps, "is_available", return_value=False),
+            patch.object(bridge, "prepare") as encode,
+        ):
+            self.assertEqual(
+                bridge.main(self.prepare_args("--require-decoder", "--mps-decode")),
+                1,
+            )
+        encode.assert_not_called()
+        self.assertFalse((self.root / "cond.safetensors").exists())
+
+    def test_only_the_video_decoder_uses_mps(self):
+        latents = self.root / "latents.safetensors"
+        save_file(
+            {"video": torch.zeros(48, 2, 4, 4), "audio": torch.zeros(18, 64)}, latents
+        )
+        media = bridge.backend_module(BACKEND, "media")
+        with (
+            patch.object(torch.backends.mps, "is_available", return_value=True),
+            patch.object(media, "decode_video") as video,
+            patch.object(media, "decode_audio") as audio,
+            patch.object(bridge, "mux"),
+        ):
+            status = bridge.main(
+                [
+                    "decode",
+                    "--backend",
+                    BACKEND,
+                    "--models",
+                    str(self.models),
+                    "--fps",
+                    "12.5",
+                    "--input",
+                    str(latents),
+                    "--out",
+                    str(self.root / "sample.mp4"),
+                    "--tile-size",
+                    "128",
+                    "--mps-decode",
+                ]
+            )
+        self.assertEqual(status, 0)
+        self.assertEqual(video.call_args.args[3], "mps")
+        self.assertEqual(video.call_args.kwargs["tile_size"], 128)
+        self.assertEqual(audio.call_args.args[3], "cpu")
+
     def test_decode_and_mux(self):
         class Windows:
             first = step = 7

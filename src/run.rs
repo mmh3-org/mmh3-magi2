@@ -111,6 +111,9 @@ pub struct Generate {
     /// Video decoder tile width in pixels. Use 128 to reduce memory or 0 for full frames.
     #[arg(long, default_value = "512", value_parser = tile_size)]
     tile_size: u32,
+    /// Decode video on the Apple GPU using PyTorch MPS. Pixels can differ from CPU decoding.
+    #[arg(long)]
+    mps_decode: bool,
     /// New MP4 file with synchronised audio.
     #[arg(long)]
     out: PathBuf,
@@ -164,6 +167,9 @@ impl Generate {
             .arg(backend)
             .arg("--out")
             .arg(out);
+        if self.mps_decode {
+            cmd.arg("--mps-decode");
+        }
         Ok(cmd)
     }
 
@@ -239,6 +245,36 @@ mod tests {
         let cmd = args.command(Path::new("/backend"));
         assert!(!cmd.get_args().any(|a| a == "--dry-run"));
         assert!(cmd.get_args().any(|a| a == "--i2v"));
+    }
+
+    #[test]
+    fn requested_decoder_is_checked_before_sampling_and_used_afterwards() -> Result<()> {
+        use clap::Parser;
+        let args = [
+            "magi2",
+            "generate",
+            "--models",
+            "models",
+            "--prompt-file",
+            "input",
+            "--out",
+            "clip.mp4",
+            "--backend",
+            "backend",
+        ];
+        for enabled in [false, true] {
+            let flag = enabled.then_some("--mps-decode");
+            let crate::Action::Generate(cmd) =
+                crate::Cli::try_parse_from(args.into_iter().chain(flag))?.command
+            else {
+                panic!()
+            };
+            for phase in ["prepare", "decode"] {
+                let bridge = cmd.bridge(phase, Path::new("result"))?;
+                assert_eq!(bridge.get_args().any(|a| a == "--mps-decode"), enabled);
+            }
+        }
+        Ok(())
     }
 
     #[test]
