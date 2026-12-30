@@ -15,12 +15,12 @@ use mlx_rs::{
 
 use super::{
     cache::LayerCache,
-    int4::{RawSlotPool, Weights},
+    int4::{Precision, RawSlotPool, Rotation, Weights, swiglu},
     io_plan::plan_readers,
     kernels::{
         fast_convrot, fused_attn_gate_transpose, fused_convrot_blk256_i8, fused_merge_streams,
         fused_qkv_norm_rope, fused_qkv_norm_rope_i8, fused_sinkhorn, fused_swiglu_convrot,
-        fused_swiglu_convrot_blk256_i8, fused_update_streams, fused_v_head_f16,
+        fused_swiglu_convrot_blk256_i8, fused_update_streams, fused_v_head_f16, magi_rms,
         mpp_attn_i8qk_gqa8_gated,
     },
     moe::PrefetchStream,
@@ -28,7 +28,65 @@ use super::{
 };
 use crate::{clip::Plan, model::Architecture};
 
+thread_local! {
+    static MIX: super::Kernel = super::pointwise(weighted_sum);
+}
+
+fn reference_sinkhorn(h: &Array) -> Result<(Array, Array, Array)> {
+    let pre = ops::sigmoid(h.index((.., ..4)))?.as_dtype(Dtype::Bfloat16)?;
+    let post = ops::sigmoid(h.index((.., 4..8)))?
+        .multiply(Array::from_f32(2.))?
+        .as_dtype(Dtype::Bfloat16)?;
+    let eps = Array::from_f32(1e-12);
+    let mut matrix =
+        ops::softmax_axis(h.index((.., 8..)).reshape(&[-1, 4, 4])?, -1, true)?.add(&eps)?;
+    for _ in 0..20 {
+        for axis in [-2, -1] {
+            matrix = matrix.divide(matrix.sum_axis(axis, true)?.add(&eps)?)?;
+        }
+    }
+    Ok((pre, post, matrix.as_dtype(Dtype::Bfloat16)?))
+}
+
+fn weighted_sum(factors: &[Array]) -> Result<Array, mlx_rs::error::Exception> {
+    let product = |i: usize| {
+        factors[2 * i]
+            .as_type::<f32>()?
+            .multiply(factors[2 * i + 1].as_type::<f32>()?)
+    };
+    let mut sum = product(0)?;
+    for i in 1..factors.len() / 2 {
+        sum = sum.add(product(i)?)?;
+    }
+    sum.as_dtype(Dtype::Bfloat16)
+}
+
+pub(super) fn mix_rows(x: &Array, pre: &Array) -> Result<Array> {
+    let n = pre.shape()[1];
+    let mut factors = Vec::with_capacity(2 * n as usize);
+    for i in 0..n {
+        factors.push(x.index((.., i, ..)));
+        factors.push(pre.index((.., i..i + 1)));
+    }
+    Ok(MIX.with_borrow_mut(|f| f(&factors))?)
+}
+
+fn update_streams(x: &Array, matrix: &Array, branch: &Array, post: &Array) -> Result<Array> {
+    // Each output stream receives the same four input streams, then the gated branch.
+    // Keep the singleton axes so the fused kernel can broadcast without a full FP32 copy.
+    let mut factors = Vec::with_capacity(10);
+    for i in 0..4 {
+        factors.push(x.index((.., i..i + 1, ..)));
+        factors.push(matrix.index((.., .., i..i + 1)));
+    }
+    factors.push(branch.expand_dims(1)?);
+    factors.push(post.expand_dims(-1)?);
+    Ok(MIX.with_borrow_mut(|f| f(&factors))?)
+}
+
 pub struct Sequence {
+    precision: Precision,
+    original: bool,
     pub sizes: [i32; 3],
     sine: Array,
     cosine: Array,
@@ -53,6 +111,12 @@ impl Sequence {
         sine.eval()?;
         cosine.eval()?;
         Ok(Self {
+            original: plan.mlx_experts,
+            precision: if plan.w4a8 {
+                Precision::W4A8
+            } else {
+                Precision::Reference(Rotation::new()?)
+            },
             sizes: [plan.video_tokens as i32, plan.audio_tokens as i32, text],
             sine,
             cosine,
@@ -113,23 +177,59 @@ impl Layer<'_> {
 
     fn normalise(&mut self, key: &str, x: &Array, dtype: Dtype) -> Result<Array> {
         let d = *x.shape().last().unwrap();
-        let weights = self.cache.bf16(&self.weights, key)?.reshape(&[-1, d])?;
+        let wide = !self.seq.precision.is_w4a8();
+        let weights = if wide {
+            self.cache.float(&self.weights, key)?
+        } else {
+            self.cache.bf16(&self.weights, key)?
+        }
+        .reshape(&[-1, d])?;
         self.seq.grouped(x, weights.shape()[0] as usize, |part, i| {
             let weight = weights.index(i as i32);
-            let y = fast::rms_norm(&part, Some(&weight), 1e-6)?;
-            if dtype == Dtype::Bfloat16 {
-                Ok(y)
-            } else {
-                Ok(y.as_dtype(dtype)?)
+            if wide
+                && !self.seq.original
+                && d == 6144
+                && part.ndim() == 2
+                && part.shape()[0] > 0
+                && dtype == Dtype::Bfloat16
+                && part.dtype() == Dtype::Bfloat16
+            {
+                return magi_rms(&part, Some(&weight));
             }
+            let input = if wide { part.as_type::<f32>()? } else { part };
+            Ok(fast::rms_norm(&input, Some(&weight), 1e-6)?.as_dtype(dtype)?)
         })
     }
 
-    fn bf16_linear(&mut self, key: &str, x: &Array, norm: bool) -> Result<Array> {
-        let w = self.cache.bf16(&self.weights, key)?;
+    fn gate_projection(&mut self, key: &str, x: &Array, norm: bool) -> Result<Array> {
+        let wide = !self.seq.precision.is_w4a8();
+        let w = if wide {
+            self.cache.float(&self.weights, key)?
+        } else {
+            self.cache.bf16(&self.weights, key)?
+        };
         let w = w.reshape(&[self.groups() as i32, -1, w.shape()[1]])?;
         self.seq.grouped(x, self.groups(), |part, i| {
             let matrix = w.index(i as i32).transpose()?;
+            if wide {
+                return row_blocks(part.shape()[0], |range| {
+                    let rows = part.index(range);
+                    if norm
+                        && !self.seq.original
+                        && rows.shape()[1] == 24576
+                        && rows.dtype() == Dtype::Bfloat16
+                    {
+                        return Ok(magi_rms(&rows, None)?.matmul(&matrix)?);
+                    }
+                    let rows = rows.as_type::<f32>()?;
+                    let input = if norm {
+                        fast::rms_norm(rows, None, 1e-6)?
+                    } else {
+                        rows
+                    };
+                    Ok(input.matmul(&matrix)?)
+                });
+            }
             let inp = if norm {
                 fast::rms_norm(&part, None, 1e-6)?
             } else {
@@ -140,6 +240,16 @@ impl Layer<'_> {
     }
 
     fn linear(&mut self, key: &str, x: &Array, groups: usize, out: usize) -> Result<Array> {
+        if let Precision::Reference(rot) = &self.seq.precision {
+            return self.seq.grouped(x, groups, |part, i| {
+                let matrix = self
+                    .cache
+                    .matrix(&self.weights, key, i * out..(i + 1) * out)?;
+                let value = matrix.forward(&rot.apply(&part)?, None)?;
+                value.eval()?;
+                Ok(value)
+            });
+        }
         let mut mats = Vec::with_capacity(groups);
         for i in 0..groups {
             mats.push(
@@ -156,14 +266,13 @@ impl Layer<'_> {
             .weights
             .shard
             .shape(&format!("{}{key}.weight", self.weights.prefix))?[0];
-        let w = self.cache.dense_matrix(&self.weights, key, 0..rows)?;
-        w.forward_unrotated(x)
+        self.linear(key, x, 1, rows)
     }
 
     fn attention(&mut self, input: &Array) -> Result<Array> {
         let a = self.arch;
         let x = self.normalise("attention.pre_norm.weight", input, Dtype::Bfloat16)?;
-        let gate = ops::sigmoid(self.bf16_linear("attention.linear_g.weight", &x, false)?)?;
+        let gate = ops::sigmoid(self.gate_projection("attention.linear_g.weight", &x, false)?)?;
         let d = a.head_dim as i32;
         let q = (a.query_heads * a.head_dim) as i32;
         let kv = (a.kv_heads * a.head_dim) as i32;
@@ -174,7 +283,8 @@ impl Layer<'_> {
             (q + 2 * kv) as usize,
         )?;
         let t_len = values.shape()[0];
-        let out = if d == 128
+        let out = if self.seq.precision.is_w4a8()
+            && d == 128
             && a.query_heads == a.kv_heads * 8
             && self.seq.sine.shape()[2] == 48
             && t_len >= 64
@@ -216,64 +326,65 @@ impl Layer<'_> {
             let sinks = self.cache.float(&self.weights, "attention.sinks")?;
             mpp_attn_i8qk_gqa8_gated(&q8, &k8, &v_f16, &qs, &ks, &sinks, &gate)?
         } else {
-            let (query, key, val) = if d == 128 && self.seq.sine.shape()[2] == 48 {
-                let (s0, s1) = if self.groups() == 1 {
-                    (t_len, t_len)
+            let (query, key, val) =
+                if !self.seq.original && d == 128 && self.seq.sine.shape()[2] == 48 {
+                    let (s0, s1) = if self.groups() == 1 {
+                        (t_len, t_len)
+                    } else {
+                        (self.seq.sizes[0], self.seq.sizes[0] + self.seq.sizes[1])
+                    };
+                    let qw = self
+                        .cache
+                        .float(&self.weights, "attention.q_norm.weight")?
+                        .reshape(&[-1, d])?;
+                    let kw = self
+                        .cache
+                        .float(&self.weights, "attention.k_norm.weight")?
+                        .reshape(&[-1, d])?;
+                    let query = fused_qkv_norm_rope(
+                        &values,
+                        &qw,
+                        &self.seq.sine,
+                        &self.seq.cosine,
+                        0,
+                        a.query_heads as i32,
+                        s0,
+                        s1,
+                    )?;
+                    let key = fused_qkv_norm_rope(
+                        &values,
+                        &kw,
+                        &self.seq.sine,
+                        &self.seq.cosine,
+                        q,
+                        a.kv_heads as i32,
+                        s0,
+                        s1,
+                    )?;
+                    let val = values
+                        .index((.., q + kv..))
+                        .reshape(&[-1, a.kv_heads as i32, d])?
+                        .transpose_axes(&[1, 0, 2])?
+                        .expand_dims(0)?;
+                    (query, key, val)
                 } else {
-                    (self.seq.sizes[0], self.seq.sizes[0] + self.seq.sizes[1])
+                    let geometry = |data: Array, heads: usize| data.reshape(&[-1, heads as i32, d]);
+                    let layout = |t: Array| t.transpose_axes(&[1, 0, 2])?.expand_dims(0);
+                    let qv = geometry(values.index((.., ..q)), a.query_heads)?;
+                    let kv_k = geometry(values.index((.., q..q + kv)), a.kv_heads)?;
+                    let kv_v = geometry(values.index((.., q + kv..)), a.kv_heads)?;
+                    let query = self.seq.rope_fallback(&self.normalise(
+                        "attention.q_norm.weight",
+                        &qv,
+                        Dtype::Float32,
+                    )?)?;
+                    let key = self.seq.rope_fallback(&self.normalise(
+                        "attention.k_norm.weight",
+                        &kv_k,
+                        Dtype::Float32,
+                    )?)?;
+                    (layout(query)?, layout(key)?, layout(kv_v)?)
                 };
-                let qw = self
-                    .cache
-                    .float(&self.weights, "attention.q_norm.weight")?
-                    .reshape(&[-1, d])?;
-                let kw = self
-                    .cache
-                    .float(&self.weights, "attention.k_norm.weight")?
-                    .reshape(&[-1, d])?;
-                let query = fused_qkv_norm_rope(
-                    &values,
-                    &qw,
-                    &self.seq.sine,
-                    &self.seq.cosine,
-                    0,
-                    a.query_heads as i32,
-                    s0,
-                    s1,
-                )?;
-                let key = fused_qkv_norm_rope(
-                    &values,
-                    &kw,
-                    &self.seq.sine,
-                    &self.seq.cosine,
-                    q,
-                    a.kv_heads as i32,
-                    s0,
-                    s1,
-                )?;
-                let val = values
-                    .index((.., q + kv..))
-                    .reshape(&[-1, a.kv_heads as i32, d])?
-                    .transpose_axes(&[1, 0, 2])?
-                    .expand_dims(0)?;
-                (query, key, val)
-            } else {
-                let geometry = |data: Array, heads: usize| data.reshape(&[-1, heads as i32, d]);
-                let layout = |t: Array| t.transpose_axes(&[1, 0, 2])?.expand_dims(0);
-                let qv = geometry(values.index((.., ..q)), a.query_heads)?;
-                let kv_k = geometry(values.index((.., q..q + kv)), a.kv_heads)?;
-                let kv_v = geometry(values.index((.., q + kv..)), a.kv_heads)?;
-                let query = self.seq.rope_fallback(&self.normalise(
-                    "attention.q_norm.weight",
-                    &qv,
-                    Dtype::Float32,
-                )?)?;
-                let key = self.seq.rope_fallback(&self.normalise(
-                    "attention.k_norm.weight",
-                    &kv_k,
-                    Dtype::Float32,
-                )?)?;
-                (layout(query)?, layout(key)?, layout(kv_v)?)
-            };
             let sinks = self.cache.bf16(&self.weights, "attention.sinks")?;
             let mixed = fast::scaled_dot_product_attention(
                 query,
@@ -283,9 +394,47 @@ impl Layer<'_> {
                 None,
                 &sinks,
             )?;
-            fused_attn_gate_transpose(&mixed, &gate)?
+            if !self.seq.original && d == 128 {
+                fused_attn_gate_transpose(&mixed, &gate)?
+            } else {
+                mixed
+                    .index(0)
+                    .transpose_axes(&[1, 0, 2])?
+                    .as_type::<f32>()?
+                    .multiply(gate.expand_dims(-1)?)?
+                    .reshape(&[-1, q])?
+                    .as_dtype(Dtype::Bfloat16)?
+            }
         };
         self.linear("attention.linear_proj", &out, self.groups(), a.hidden)
+    }
+
+    fn reference_ff(
+        &mut self,
+        rot: &Rotation,
+        prefix: &str,
+        x: &Array,
+        groups: usize,
+        inner: usize,
+    ) -> Result<Array> {
+        let width = self.arch.hidden;
+        self.seq.grouped(x, groups, |part, i| {
+            let up = self.cache.matrix(
+                &self.weights,
+                &format!("mlp.{prefix}gate_up_proj"),
+                2 * i * inner..2 * (i + 1) * inner,
+            )?;
+            let down = self.cache.matrix(
+                &self.weights,
+                &format!("mlp.{prefix}down_proj"),
+                i * width..(i + 1) * width,
+            )?;
+            row_blocks(part.shape()[0], |range| {
+                let rows = part.index(range);
+                let pair = up.forward(&rot.apply(&rows)?, None)?;
+                down.forward(&rot.apply(&swiglu(&pair)?)?, None)
+            })
+        })
     }
 
     fn feed_forward_rot(
@@ -383,8 +532,31 @@ impl Layer<'_> {
         Ok(ops::concatenate(&parts, 0)?)
     }
 
+    fn experts(&mut self, split: &Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
+        super::moe::Experts {
+            arch: self.arch,
+            batch: self.batch,
+            weights: &self.weights,
+            cache: self.cache,
+            precision: &self.seq.precision,
+        }
+        .run_with_prefetch(split, prefetch)
+    }
+
     fn mlp(&mut self, input: &Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
         let x = self.normalise("mlp.pre_norm.weight", input, Dtype::Bfloat16)?;
+        if let Precision::Reference(rot) = &self.seq.precision {
+            if !self.routed {
+                return self.reference_ff(rot, "", &x, 3, self.arch.dense);
+            }
+            let split = self.project("mlp.split_linear", &x)?;
+            let routed = self.experts(&split, prefetch)?;
+            let merged = self.project("mlp.merge_linear", &routed)?;
+            merged.eval()?;
+            let shared = self.reference_ff(rot, "shared_", &x, 1, self.arch.expert_hidden)?;
+            let specific = self.reference_ff(rot, "modality_", &x, 3, self.arch.expert_hidden)?;
+            return Ok(merged.add(shared.add(specific)?)?);
+        }
         if !self.routed {
             if x.shape()[1] % 256 == 0 && self.arch.dense.is_multiple_of(256) {
                 let (x_i8, x_sc) = fused_convrot_blk256_i8(&x)?;
@@ -403,15 +575,7 @@ impl Layer<'_> {
         if split_mat.can_w4a8(x.shape()[0]) {
             let (x_i8, x_sc) = fused_convrot_blk256_i8(&x)?;
             let split = split_mat.forward_i8(&x_i8, &x_sc)?;
-            let routed = {
-                let mut experts = super::moe::Experts {
-                    arch: self.arch,
-                    batch: self.batch,
-                    weights: &self.weights,
-                    cache: self.cache,
-                };
-                experts.run_with_prefetch(&split, prefetch)?
-            };
+            let routed = self.experts(&split, prefetch)?;
             let merged = self.project("mlp.merge_linear", &routed)?;
             let shared =
                 self.feed_forward_i8("shared_", &x_i8, &x_sc, &x, 1, self.arch.expert_hidden)?;
@@ -421,15 +585,7 @@ impl Layer<'_> {
         } else {
             let x_rot = fast_convrot(&x)?;
             let split = split_mat.forward(&x_rot)?;
-            let routed = {
-                let mut experts = super::moe::Experts {
-                    arch: self.arch,
-                    batch: self.batch,
-                    weights: &self.weights,
-                    cache: self.cache,
-                };
-                experts.run_with_prefetch(&split, prefetch)?
-            };
+            let routed = self.experts(&split, prefetch)?;
             let merged = self.project("mlp.merge_linear", &routed)?;
             let shared = self.feed_forward_rot("shared_", &x_rot, 1, self.arch.expert_hidden)?;
             let specific =
@@ -438,147 +594,183 @@ impl Layer<'_> {
         }
     }
 
-    fn residual_attn(&mut self, input: &Array) -> Result<Array> {
-        let stream = input.reshape(&[-1, 4, self.arch.hidden as i32])?;
-        let bias = self.cache.float(&self.weights, "mhc_attn.bias")?;
-        let h = self
-            .bf16_linear("mhc_attn.proj.weight", input, true)?
-            .add(&bias)?;
-        let (pre, post, matrix) = fused_sinkhorn(&h)?;
-        let rows = fused_merge_streams(&stream, &pre)?;
-        let branch = self.attention(&rows)?;
-        drop(rows);
-        let out = fused_update_streams(&stream, &matrix, &branch, &post)?;
-        let out = out.reshape(&[-1, input.shape()[1]])?;
-        out.eval()?;
-        Ok(out)
-    }
-
-    fn residual_mlp(
+    fn residual(
         &mut self,
         input: &Array,
-        prefetch: Option<PrefetchStream<'_>>,
+        name: &str,
+        f: impl FnOnce(&mut Self, &Array) -> Result<Array>,
     ) -> Result<Array> {
         let stream = input.reshape(&[-1, 4, self.arch.hidden as i32])?;
-        let bias = self.cache.float(&self.weights, "mhc_mlp.bias")?;
+        let bias = self.cache.float(&self.weights, &format!("{name}.bias"))?;
         let h = self
-            .bf16_linear("mhc_mlp.proj.weight", input, true)?
+            .gate_projection(&format!("{name}.proj.weight"), input, true)?
             .add(&bias)?;
-        let (pre, post, matrix) = fused_sinkhorn(&h)?;
-        let rows = fused_merge_streams(&stream, &pre)?;
-        let branch = self.mlp(&rows, prefetch)?;
+        let (pre, post, matrix) = if !self.seq.original {
+            fused_sinkhorn(&h, !self.seq.precision.is_w4a8())?
+        } else {
+            reference_sinkhorn(&h)?
+        };
+        if !self.seq.original {
+            let rows = fused_merge_streams(&stream, &pre)?;
+            let branch = f(self, &rows)?;
+            let out = fused_update_streams(&stream, &matrix, &branch, &post)?
+                .reshape(&[-1, input.shape()[1]])?;
+            out.eval()?;
+            return Ok(out);
+        }
+        let count = input.shape()[0];
+        let rows = row_blocks(count, |range| {
+            mix_rows(&stream.index(range.clone()), &pre.index(range))
+        })?;
+        let branch = f(self, &rows)?;
+        branch.eval()?;
         drop(rows);
-        let out = fused_update_streams(&stream, &matrix, &branch, &post)?;
-        let out = out.reshape(&[-1, input.shape()[1]])?;
-        out.eval()?;
-        Ok(out)
+        row_blocks(count, |range| {
+            let out = update_streams(
+                &stream.index(range.clone()),
+                &matrix.index(range.clone()),
+                &branch.index(range.clone()),
+                &post.index(range),
+            )?;
+            Ok(out.reshape(&[-1, input.shape()[1]])?)
+        })
     }
 
-    pub fn run(&mut self, input: Array, pool: Option<&RawSlotPool>) -> Result<Array> {
-        let a = self.arch;
-        if let Some(pool) = pool
-            && self.routed
-            && pool.batch() == self.batch
-            && !self.cache.raw_moe_ready(a.heads)
-            && !self.cache.pin_moe
-        {
-            let windows_per_head = a.experts.div_ceil(self.batch);
-            let total_windows = a.heads * windows_per_head;
-            let n_slots = pool.len();
-            let slot_ptrs: Arc<Vec<_>> = Arc::new((0..n_slots).map(|s| pool.ptrs(s)).collect());
-            let worker_weights = Weights {
-                shard: self.weights.shard,
-                prefix: self.weights.prefix.clone(),
-            };
-            let batch = self.batch;
-            let mut workers = plan_readers(8, total_windows);
-            let in_flight = 4usize.min(n_slots.saturating_sub(2).max(1));
-
-            return std::thread::scope(|scope| -> Result<Array> {
-                let (free_tx, free_rx) = sync_channel::<usize>(n_slots);
-                for slot in 0..n_slots {
-                    free_tx.send(slot).expect("seed slot pool");
-                }
-                let free_rx = Arc::new(Mutex::new(free_rx));
-                let next_win = Arc::new(AtomicUsize::new(0));
-                let (res_tx, res_rx) = sync_channel::<(usize, Result<usize>)>(n_slots);
-                let (ready_tx, ready_rx) = sync_channel::<Result<usize>>(n_slots);
-
-                if let Some(ref mut rpool) = workers {
-                    while let Some(_slot) = rpool.take_slot() {
-                        let next_win = Arc::clone(&next_win);
-                        let free_rx = Arc::clone(&free_rx);
-                        let slot_ptrs = Arc::clone(&slot_ptrs);
-                        let res_tx = res_tx.clone();
-                        let ww = Weights {
-                            shard: worker_weights.shard,
-                            prefix: worker_weights.prefix.clone(),
-                        };
-                        std::thread::Builder::new().spawn_scoped(scope, move || {
-                            loop {
-                                // Acquire a buffer slot BEFORE claiming a window index so the
-                                // worker holding `next` always owns a slot (prevents reorder
-                                // deadlock across all OS thread interleavings).
-                                let Ok(slot) = free_rx.lock().unwrap().recv() else {
-                                    break;
-                                };
-                                let idx = next_win.fetch_add(1, Ordering::Relaxed);
-                                if idx >= total_windows {
-                                    break;
-                                }
-                                let head = idx / windows_per_head;
-                                let w = idx % windows_per_head;
-                                let s = w * batch;
-                                let e = (s + batch).min(a.experts);
-                                let base = head * a.experts;
-                                let res = ww
-                                    .read_raw_into_slot(base + s..base + e, slot_ptrs[slot])
-                                    .map(|()| slot);
-                                if res_tx.send((idx, res)).is_err() {
-                                    break;
-                                }
-                            }
-                        })?;
-                    }
-                }
-                drop(res_tx);
-
-                std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let mut pending = BTreeMap::new();
-                    let mut next = 0usize;
-                    for (idx, item) in res_rx {
-                        pending.insert(idx, item);
-                        while let Some(ready) = pending.remove(&next) {
-                            let failed = ready.is_err();
-                            if ready_tx.send(ready).is_err() || failed {
-                                return;
-                            }
-                            next += 1;
-                        }
-                    }
-                })?;
-
-                // GPU runs attention + dense projections while NVMe threads fill the MTLBuffer pool!
-                let h = self.residual_attn(&input);
-                drop(input);
-                let out = h.and_then(|h| {
-                    let stream = PrefetchStream {
-                        pool,
-                        ready_rx: &ready_rx,
-                        free_tx: &free_tx,
-                        in_flight,
-                    };
-                    self.residual_mlp(&h, Some(stream))
-                });
-                drop(ready_rx);
-                drop(free_tx);
-                out
-            });
+    pub fn run(&mut self, input: Array, pool: Option<&mut RawSlotPool>) -> Result<Array> {
+        if !self.routed {
+            return self.apply(input, None);
         }
+        if self.cache.pin_moe {
+            if let Some(bank) = self.cache.resident.take() {
+                let stream = PrefetchStream {
+                    pool: &bank,
+                    ready_rx: None,
+                    free_tx: None,
+                    in_flight: 4,
+                };
+                let output = self.apply(input, Some(stream));
+                self.cache.resident = Some(bank);
+                return output;
+            }
+            let mut bank = RawSlotPool::pinned(self.arch, self.batch)?;
+            let output = self.fill_and_apply(input, &mut bank)?;
+            self.cache.resident = Some(bank);
+            return Ok(output);
+        }
+        match pool {
+            Some(pool) => self.fill_and_apply(input, pool),
+            None => self.apply(input, None),
+        }
+    }
 
-        let h = self.residual_attn(&input)?;
+    fn apply(&mut self, input: Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
+        let h = self.residual(&input, "mhc_attn", Self::attention)?;
         drop(input);
-        self.residual_mlp(&h, None)
+        self.residual(&h, "mhc_mlp", |layer, x| layer.mlp(x, prefetch))
+    }
+
+    fn fill_and_apply(&mut self, input: Array, pool: &mut RawSlotPool) -> Result<Array> {
+        pool.align(&self.weights)?;
+        let a = self.arch;
+        let pinned = self.cache.pin_moe;
+        debug_assert_eq!(pool.batch(), self.batch);
+        let windows_per_head = a.experts.div_ceil(self.batch);
+        let total_windows = a.heads * windows_per_head;
+        let n_slots = pool.len();
+        let slot_ptrs: Vec<_> = (0..n_slots).map(|s| pool.ptrs(s)).collect();
+        let worker_weights = Weights {
+            shard: self.weights.shard,
+            prefix: self.weights.prefix.clone(),
+        };
+        let batch = self.batch;
+        let mut workers = plan_readers(8, total_windows);
+        let in_flight = 4usize.min(n_slots.saturating_sub(2).max(1));
+
+        std::thread::scope(|scope| -> Result<Array> {
+            let (free_tx, free_rx) = sync_channel::<usize>(n_slots);
+            for slot in 0..n_slots {
+                free_tx.send(slot).expect("seed slot pool");
+            }
+            // A pinned slot belongs to exactly one window. Closing the work queue
+            // after seeding it lets each worker finish without recycling storage.
+            let free_tx = (!pinned).then_some(free_tx);
+            let free_rx = Arc::new(Mutex::new(free_rx));
+            let next_win = Arc::new(AtomicUsize::new(0));
+            let (res_tx, res_rx) = sync_channel::<(usize, Result<usize>)>(n_slots);
+            let (ready_tx, ready_rx) = sync_channel::<Result<usize>>(n_slots);
+
+            if let Some(ref mut rpool) = workers {
+                while let Some(_slot) = rpool.take_slot() {
+                    let next_win = Arc::clone(&next_win);
+                    let free_rx = Arc::clone(&free_rx);
+                    let slot_ptrs = &slot_ptrs;
+                    let res_tx = res_tx.clone();
+                    let ww = Weights {
+                        shard: worker_weights.shard,
+                        prefix: worker_weights.prefix.clone(),
+                    };
+                    std::thread::Builder::new().spawn_scoped(scope, move || {
+                        loop {
+                            // Claim a buffer first so the next window in order cannot be starved.
+                            let Ok(slot) = free_rx.lock().unwrap().recv() else {
+                                break;
+                            };
+                            let idx = if pinned {
+                                slot
+                            } else {
+                                next_win.fetch_add(1, Ordering::Relaxed)
+                            };
+                            if idx >= total_windows {
+                                break;
+                            }
+                            let head = idx / windows_per_head;
+                            let w = idx % windows_per_head;
+                            let s = w * batch;
+                            let e = (s + batch).min(a.experts);
+                            let base = head * a.experts;
+                            // SAFETY: Each slot is issued once and returned only after
+                            // its final dependent GPU operation has completed. Pinned
+                            // slots are never reissued. The scope keeps the pool alive.
+                            #[allow(unsafe_code)]
+                            let res = unsafe {
+                                ww.read_raw_into_slot(base + s..base + e, slot_ptrs[slot])
+                            }
+                            .map(|()| slot);
+                            if res_tx.send((idx, res)).is_err() {
+                                break;
+                            }
+                        }
+                    })?;
+                }
+            }
+            drop(res_tx);
+
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                let mut pending = BTreeMap::new();
+                let mut next = 0usize;
+                for (idx, item) in res_rx {
+                    pending.insert(idx, item);
+                    while let Some(ready) = pending.remove(&next) {
+                        let failed = ready.is_err();
+                        if ready_tx.send(ready).is_err() || failed {
+                            return;
+                        }
+                        next += 1;
+                    }
+                }
+            })?;
+
+            let stream = PrefetchStream {
+                pool,
+                ready_rx: Some(&ready_rx),
+                free_tx: free_tx.as_ref(),
+                in_flight,
+            };
+            let out = self.apply(input, Some(stream));
+            drop(ready_rx);
+            drop(free_tx);
+            out
+        })
     }
 }
 
@@ -586,6 +778,53 @@ impl Layer<'_> {
 mod tests {
     use super::*;
     use crate::engine::BLOCK_ROWS;
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn residual_kernels_match_the_mlx_reduction_order() -> Result<()> {
+        let mut state = 0x0002_badd_eece_eed1_u64;
+        let mut sample = |shape: &[i32]| {
+            let data: Vec<_> = (0..shape.iter().product::<i32>())
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state as i32 as f32 * (3.0 / i32::MAX as f32)
+                })
+                .collect();
+            Array::from_slice(&data, shape)
+        };
+        for width in [6144, 24576] {
+            let data = sample(&[37, width]).as_dtype(Dtype::Bfloat16)?;
+            let scale = (width == 6144).then(|| sample(&[width]));
+            let actual = magi_rms(&data, scale.as_ref())?;
+            let expected = fast::rms_norm(data.as_type::<f32>()?, scale.as_ref(), 1e-6)?
+                .as_dtype(actual.dtype())?;
+            assert_eq!(
+                actual
+                    .ne(&expected)?
+                    .as_type::<i32>()?
+                    .sum(false)?
+                    .item_exact::<i32>(),
+                0
+            );
+        }
+        let h = sample(&[32771, 24]);
+        let (pre, post, matrix) = fused_sinkhorn(&h, true)?;
+        let (p, q, m) = reference_sinkhorn(&h)?;
+        for (actual, expected) in [(pre, p), (post, q), (matrix, m)] {
+            assert_eq!(
+                actual
+                    .view::<u16>()?
+                    .ne(expected.view::<u16>()?)?
+                    .as_type::<i32>()?
+                    .sum(false)?
+                    .item_exact::<i32>(),
+                0
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "uses the local Metal device"]
@@ -638,6 +877,8 @@ mod tests {
         sine[boundary..].fill(1.);
         cosine[boundary..].fill(0.);
         let seq = Sequence {
+            original: false,
+            precision: Precision::W4A8,
             sizes: [n - 2, 1, 1],
             sine: Array::from_slice(&sine, &[n, 1, 1]),
             cosine: Array::from_slice(&cosine, &[n, 1, 1]),

@@ -2,7 +2,7 @@ use anyhow::{Result, ensure};
 use clap::Args;
 use serde::Serialize;
 
-use crate::model::MAGI2;
+use crate::model::{Encoding, MAGI2};
 
 #[derive(Args, Clone, Debug)]
 pub struct Request {
@@ -19,6 +19,12 @@ pub struct Request {
     /// Use ten paired steps with Euler video and second-order audio. Changes the output.
     #[arg(long, conflicts_with = "steps")]
     pub fast: bool,
+    /// Use Metal 4 INT8 activation and attention kernels. Changes routing and output.
+    #[arg(long)]
+    pub w4a8: bool,
+    /// Use the original MLX gather_qmm expert projections for comparison.
+    #[arg(long, conflicts_with = "w4a8")]
+    pub mlx_experts: bool,
     /// Maximum number of adjacent experts per Metal batch.
     #[arg(long, default_value_t = 16)]
     pub experts_per_batch: usize,
@@ -43,41 +49,50 @@ pub struct Plan {
     pub steps: u16,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub fast: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub w4a8: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mlx_experts: bool,
     pub experts_per_batch: usize,
     pub ram_cache_layers: usize,
     #[serde(skip_serializing_if = "is_zero_f32")]
     pub step_cache: f32,
-    pub packed_expert_batch_bytes: u64,
-    pub transformer_bytes: u64,
-    pub uncached_bytes_for_all_steps: u64,
 }
 
+#[derive(Serialize)]
+pub struct Report<'a> {
+    #[serde(flatten)]
+    clip: &'a Plan,
+    encoding: Encoding,
+    packed_expert_batch_bytes: u64,
+    transformer_bytes: u64,
+    uncached_bytes_for_all_steps: u64,
+}
+
+impl Plan {
+    pub fn validate_encoding(&self, encoding: Encoding) -> Result<()> {
+        ensure!(
+            encoding == Encoding::Signed
+                || (!self.w4a8 && !self.mlx_experts && self.ram_cache_layers == 0),
+            "codebook weights use streamed BF16 projections. Omit --w4a8, --mlx-experts and --ram-cache-layers"
+        );
+        Ok(())
+    }
+
+    pub fn report(&self, encoding: Encoding) -> Result<Report<'_>> {
+        self.validate_encoding(encoding)?;
+        let transformer_bytes = encoding.transformer_bytes();
+        Ok(Report {
+            clip: self,
+            encoding,
+            packed_expert_batch_bytes: (encoding.expert_bytes() * self.experts_per_batch) as u64,
+            transformer_bytes,
+            uncached_bytes_for_all_steps: transformer_bytes * u64::from(self.steps),
+        })
+    }
+}
 impl Request {
-    pub fn plan(&self) -> Result<Plan> {
-        ensure!(
-            self.fps == 12.5 || self.fps == 25.,
-            "fps must be 12.5 or 25"
-        );
-        ensure!(
-            self.seconds > 0. && self.seconds <= 30.,
-            "duration must be in (0, 30] seconds"
-        );
-        let steps = if self.fast { 10 } else { self.steps };
-        ensure!(steps != 0, "steps must be positive");
-        ensure!(
-            (1..=MAGI2.experts).contains(&self.experts_per_batch),
-            "expert batch must be in 1..={}",
-            MAGI2.experts
-        );
-        let routed_layers = MAGI2.layers - 2 * MAGI2.outer;
-        ensure!(
-            self.ram_cache_layers <= routed_layers,
-            "ram-cache-layers must be in 0..={routed_layers}"
-        );
-        ensure!(
-            self.step_cache.is_finite() && self.step_cache >= 0.0,
-            "step-cache must be non-negative and finite"
-        );
+    pub fn validate_geometry(&self) -> Result<()> {
         for dim in [self.width, self.height] {
             ensure!(
                 dim >= 32 && dim.is_multiple_of(16),
@@ -87,6 +102,40 @@ impl Request {
         ensure!(
             u64::from(self.width) * u64::from(self.height) <= 1280 * 720,
             "the supported pixel budget is 1280 × 720"
+        );
+
+        ensure!(
+            self.fps == 12.5 || self.fps == 25.,
+            "fps must be 12.5 or 25"
+        );
+        ensure!(
+            self.seconds > 0. && self.seconds <= 30.,
+            "duration must be in (0, 30] seconds"
+        );
+        Ok(())
+    }
+
+    pub fn plan(&self) -> Result<Plan> {
+        self.validate_geometry()?;
+        let steps = if self.fast { 10 } else { self.steps };
+        ensure!(steps != 0, "steps must be positive");
+        ensure!(
+            (1..=MAGI2.experts).contains(&self.experts_per_batch),
+            "expert batch must be in 1..={}",
+            MAGI2.experts
+        );
+        ensure!(
+            !self.mlx_experts || self.ram_cache_layers == 0,
+            "the MLX comparison path does not cache routed layers"
+        );
+        let routed_layers = MAGI2.layers - 2 * MAGI2.outer;
+        ensure!(
+            self.ram_cache_layers <= routed_layers,
+            "ram-cache-layers must be in 0..={routed_layers}"
+        );
+        ensure!(
+            self.step_cache.is_finite() && self.step_cache >= 0.0,
+            "step-cache must be non-negative and finite"
         );
         let wanted = self.fps * self.seconds;
         let wanted = if (wanted - wanted.round()).abs() < 1e-6 {
@@ -101,9 +150,6 @@ impl Request {
         let audio = (frames as f64 * 44100. / (self.fps * 1024.)).ceil() as usize;
         let video = grid.iter().product::<usize>();
         let max_text_tokens = MAGI2.max_text_tokens(video + audio)?;
-        let bytes = 244_853_249_152u64;
-        let one_expert = 3 * MAGI2.expert_dim * MAGI2.expert_hidden / 2
-            + size_of::<f32>() * (2 * MAGI2.expert_hidden + MAGI2.expert_dim);
         Ok(Plan {
             video_grid: grid,
             frames,
@@ -115,12 +161,11 @@ impl Request {
             residual_bytes_without_text: (video + audio) * MAGI2.residual_width() * 2,
             steps,
             fast: self.fast,
+            w4a8: self.w4a8,
+            mlx_experts: self.mlx_experts,
             experts_per_batch: self.experts_per_batch,
             ram_cache_layers: self.ram_cache_layers,
             step_cache: self.step_cache,
-            packed_expert_batch_bytes: (one_expert * self.experts_per_batch) as u64,
-            transformer_bytes: bytes,
-            uncached_bytes_for_all_steps: bytes * u64::from(steps),
         })
     }
 }
@@ -227,6 +272,8 @@ mod tests {
             fps: 12.5,
             steps: 16,
             fast: true,
+            w4a8: false,
+            mlx_experts: false,
             experts_per_batch: 8,
             ram_cache_layers: 0,
             step_cache: 0.0,
@@ -266,6 +313,8 @@ mod tests {
             fps: 12.5,
             steps: 16,
             fast: false,
+            w4a8: false,
+            mlx_experts: false,
             experts_per_batch: 8,
             ram_cache_layers: 0,
             step_cache: 0.0,

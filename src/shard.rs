@@ -23,15 +23,19 @@ const HEADER_LIMIT: usize = 2 * 1024 * 1024;
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq)]
 pub enum Dtype {
     F32,
+    BF16,
     I8,
     U8,
+    #[serde(rename = "F8_E4M3")]
+    E4m3,
 }
 
 impl Dtype {
     fn size(self) -> usize {
         match self {
             Self::F32 => 4,
-            Self::I8 | Self::U8 => 1,
+            Self::BF16 => 2,
+            Self::I8 | Self::U8 | Self::E4m3 => 1,
         }
     }
 }
@@ -54,6 +58,12 @@ impl Entry {
             .try_fold(self.dtype.size(), |n, &d| n.checked_mul(d))
             .context("shape overflows address space")
     }
+}
+
+struct Rows {
+    offset: u64,
+    bytes: usize,
+    stride: usize,
 }
 
 #[derive(Debug)]
@@ -147,33 +157,41 @@ impl Shard {
         Ok(())
     }
 
+    fn rows(&self, name: &str, range: &Range<usize>) -> Result<Rows> {
+        let entry = self.entry(name)?;
+        let count = entry.shape[0];
+        ensure!(
+            range.start < range.end && range.end <= count,
+            "invalid slice {range:?} of {name} ({count})"
+        );
+        let stride = entry.bytes()? / count;
+        Ok(Rows {
+            offset: self.base + (entry.data_offsets[0] + stride * range.start) as u64,
+            bytes: stride * range.len(),
+            stride,
+        })
+    }
+
     fn read_rows_into<T: bytemuck::Pod>(
         &self,
         name: &str,
         range: Range<usize>,
         dst: &mut Vec<T>,
     ) -> Result<()> {
-        let e = self.entry(name)?;
-        let count = e.shape[0];
-        ensure!(
-            range.start < range.end && range.end <= count,
-            "invalid slice {range:?} of {name} ({count})"
-        );
-        let stride = e.bytes()? / count;
-        let offset = e.data_offsets[0] + stride * range.start;
+        let rows = self.rows(name, &range)?;
         let size = size_of::<T>();
-        ensure!(stride.is_multiple_of(size), "misaligned rows in {name}");
-        let needed = (stride / size) * range.len();
+        ensure!(
+            rows.stride.is_multiple_of(size),
+            "misaligned rows in {name}"
+        );
+        let needed = rows.bytes / size;
         if dst.len() < needed {
             dst.resize(needed, T::zeroed());
         } else {
             dst.truncate(needed);
         }
         self.file
-            .read_exact_at(
-                bytemuck::cast_slice_mut(&mut dst[..needed]),
-                self.base + offset as u64,
-            )
+            .read_exact_at(bytemuck::cast_slice_mut(&mut dst[..needed]), rows.offset)
             .with_context(|| format!("reading {name} rows {range:?}"))?;
         Ok(())
     }
@@ -182,6 +200,10 @@ impl Shard {
         let mut data = Vec::new();
         self.read_rows_into(name, range, &mut data)?;
         Ok(data)
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
     }
 
     pub fn bytes(&self, name: &str, range: Range<usize>) -> Result<Vec<u8>> {
@@ -243,62 +265,50 @@ impl Shard {
         Ok(())
     }
 
-    /// Zero-copy `pread` of packed INT4 bytes directly into a caller-owned slice (e.g. a shared `MTLBuffer`).
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub fn read_words_exact_into_bytes(
-        &self,
-        name: &str,
-        range: Range<usize>,
-        dst: &mut [u8],
-    ) -> Result<usize> {
-        let e = self.entry(name)?;
-        ensure!(e.dtype == Dtype::I8, "expected packed nibbles in {name}");
-        let count = e.shape[0];
-        ensure!(
-            range.start < range.end && range.end <= count,
-            "invalid slice {range:?} of {name} ({count})"
-        );
-        let stride = e.bytes()? / count;
-        let offset = e.data_offsets[0] + stride * range.start;
-        let needed = stride * range.len();
-        ensure!(
-            needed <= dst.len(),
-            "destination buffer {} smaller than {needed} for {name}",
-            dst.len()
-        );
-        self.file
-            .read_exact_at(&mut dst[..needed], self.base + offset as u64)
-            .with_context(|| format!("reading {name} rows {range:?}"))?;
-        Ok(needed)
+    pub fn page_offset(&self, name: &str) -> Result<usize> {
+        Ok(self.rows(name, &(0..1))?.offset as usize % crate::engine::io_plan::PAGE_BYTES)
     }
 
-    /// Zero-copy `pread` of F32 scale rows directly into a caller-owned slice (e.g. a shared `MTLBuffer`).
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub fn read_floats_exact_into_bytes(
+    pub fn read_into_slot(
         &self,
         name: &str,
+        dtype: Dtype,
         range: Range<usize>,
         dst: &mut [u8],
     ) -> Result<usize> {
-        let e = self.entry(name)?;
-        ensure!(e.dtype == Dtype::F32, "expected F32 in {name}");
-        let count = e.shape[0];
+        use crate::engine::io_plan::{PAGE_BYTES, page_parts, page_shift};
         ensure!(
-            range.start < range.end && range.end <= count,
-            "invalid slice {range:?} of {name} ({count})"
+            self.entry(name)?.dtype == dtype,
+            "expected {dtype:?} in {name}"
         );
-        let stride = e.bytes()? / count;
-        let offset = e.data_offsets[0] + stride * range.start;
-        let needed = stride * range.len();
-        ensure!(
-            needed <= dst.len(),
-            "destination buffer {} smaller than {needed} for {name}",
-            dst.len()
-        );
-        self.file
-            .read_exact_at(&mut dst[..needed], self.base + offset as u64)
-            .with_context(|| format!("reading {name} rows {range:?}"))?;
-        Ok(needed)
+        let rows = self.rows(name, &range)?;
+        let span = dst
+            .get_mut(..rows.bytes)
+            .with_context(|| format!("slot too small for {name}"))?;
+        // Darwin can cache almost an entire large F_NOCACHE read if either end
+        // misses a page boundary. Keep the two partial pages separate.
+        let mut offset = rows.offset;
+        let (prefix, body) = if dtype == Dtype::I8
+            && span.len() >= PAGE_BYTES
+            && page_shift(offset as usize, span.as_ptr() as usize) == 0
+        {
+            page_parts(offset as usize, span.len())
+        } else {
+            (0, span.len())
+        };
+        let (first, remaining) = span.split_at_mut(prefix);
+        let (middle, last) = remaining.split_at_mut(body);
+        for part in [first, middle, last] {
+            if !part.is_empty() {
+                self.file
+                    .read_exact_at(part, offset)
+                    .with_context(|| format!("reading {name} rows {range:?}"))?;
+                offset += part.len() as u64;
+            }
+        }
+        Ok(rows.bytes)
     }
 }
 
@@ -341,6 +351,62 @@ pub fn write_tensors(
 mod tests {
     use super::*;
     use std::io::Write;
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn streaming_reads_only_the_requested_rows_and_keeps_the_edges() -> Result<()> {
+        use crate::engine::io_plan::{PAGE_BYTES, page_shift};
+        let mut file = tempfile::NamedTempFile::new()?;
+        let length = PAGE_BYTES * 3;
+        let mut header = format!(
+            r#"{{"w":{{"dtype":"I8","shape":[3,{PAGE_BYTES}],"data_offsets":[0,{length}]}}}}"#
+        );
+        header.extend(std::iter::repeat_n(' ', 14664 - 8 - header.len()));
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(header.as_bytes())?;
+        let input: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+        file.write_all(&input)?;
+        let shard = Shard::open_nocache(file.path())?;
+        let offset = shard.page_offset("w")?;
+        assert_eq!(offset, 14664);
+        for misalign in [0, 1] {
+            let mut buf = vec![255; length + PAGE_BYTES + 1];
+            let start = page_shift(offset, buf.as_ptr() as usize) + misalign;
+            let written = shard.read_into_slot("w", Dtype::I8, 1..3, &mut buf[start..])?;
+            assert_eq!(written, 2 * PAGE_BYTES);
+            assert_eq!(&buf[start..start + written], &input[PAGE_BYTES..]);
+            assert!(
+                buf[..start]
+                    .iter()
+                    .chain(&buf[start + written..])
+                    .all(|&x| x == 255)
+            );
+        }
+        let mut buf = vec![0; length];
+        assert!(
+            shard
+                .read_into_slot("w", Dtype::I8, 0..3, &mut buf[1..])
+                .is_err()
+        );
+        assert!(
+            shard
+                .read_into_slot("w", Dtype::F32, 0..3, &mut buf)
+                .is_err()
+        );
+        assert!(
+            shard
+                .read_into_slot("w", Dtype::I8, 1..4, &mut buf)
+                .is_err()
+        );
+        file.as_file()
+            .set_len(file.as_file().metadata()?.len() - 1)?;
+        assert!(
+            shard
+                .read_into_slot("w", Dtype::I8, 0..3, &mut buf)
+                .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn selecting_an_expert_reads_exactly_the_requested_rows() -> Result<()> {
         let mut f = tempfile::NamedTempFile::new()?;

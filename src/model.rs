@@ -77,11 +77,12 @@ impl Architecture {
         Ok(())
     }
 
-    pub fn validate_layer(self, shard: &Shard, layer: usize) -> Result<()> {
+    pub fn validate_layer(self, shard: &Shard, layer: usize) -> Result<Encoding> {
         let prefix = format!("block.layers.{layer}.");
         let float =
             |key: &str, shape: &[usize]| shard.expect(&format!("{prefix}{key}"), Dtype::F32, shape);
-        let matrix = |key: &str, shape: &[usize]| {
+        let mut encoding = None;
+        let mut matrix = |key: &str, shape: &[usize]| {
             let path = format!("{prefix}{key}");
             let meta = format!("{path}.comfy_quant");
             let [len] = *shard.shape(&meta)? else {
@@ -97,21 +98,41 @@ impl Architecture {
                 None
             };
             ensure!(
-                q.format == "convrot_w4a4"
-                    && q.convrot
-                    && q.convrot_groupsize == 256
-                    && q.quant_group_size == 64
-                    && q.num_experts == bank,
-                "expected MAGI-2 INT4 ConvRot at {path}"
+                q.convrot && q.convrot_groupsize == 256 && q.num_experts == bank,
+                "invalid ConvRot layout at {path}"
+            );
+            let layout = match q.layout {
+                Layout::Signed {
+                    quant_group_size: 64,
+                } => Encoding::Signed,
+                Layout::Codebook { group_size: 16 } => Encoding::Codebook,
+                _ => anyhow::bail!("unsupported group size at {path}"),
+            };
+            ensure!(
+                *encoding.get_or_insert(layout) == layout,
+                "mixed weight layouts in {prefix}"
             );
             let mut packed = shape.to_vec();
-            *packed.last_mut().unwrap() /= 2;
+            let last = packed.len() - 1;
+            packed[last] /= 2;
             shard.expect(&format!("{path}.weight"), Dtype::I8, &packed)?;
-            shard.expect(
-                &format!("{path}.weight_scale"),
-                Dtype::F32,
-                &shape[..shape.len() - 1],
-            )
+            let book = format!("{path}.weight_codebook");
+            match layout {
+                Encoding::Signed => {
+                    ensure!(!shard.contains(&book), "unexpected codebook at {path}");
+                    shard.expect(&format!("{path}.weight_scale"), Dtype::F32, &shape[..last])
+                }
+                Encoding::Codebook => {
+                    packed[last] /= 8;
+                    shard.expect(&book, Dtype::F32, &[16])?;
+                    shard.expect(
+                        &format!("{path}.weight_s_channel"),
+                        Dtype::F32,
+                        &shape[..last],
+                    )?;
+                    shard.expect(&format!("{path}.weight_s_rel"), Dtype::E4m3, &packed)
+                }
+            }
         };
         let routed = self.routed(layer);
         let groups = if routed { 1 } else { 3 };
@@ -155,16 +176,53 @@ impl Architecture {
             matrix("mlp.gate_up_proj", &[3 * 2 * self.dense, h])?;
             matrix("mlp.down_proj", &[3 * h, self.dense])?;
         }
-        Ok(())
+        encoding.context("missing ConvRot weights")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    /// MAGI-2-INT4-ConvRot with signed nibbles and channel scales.
+    Signed,
+    /// MAGI-2-W4A8-ConvRot with a 16-entry table and E4M3 group scales.
+    Codebook,
+}
+
+impl Encoding {
+    pub const fn transformer_bytes(self) -> u64 {
+        match self {
+            Self::Signed => 244_853_249_152,
+            Self::Codebook => 274_976_763_040,
+        }
+    }
+
+    pub const fn expert_bytes(self) -> usize {
+        let elements = 3 * MAGI2.expert_dim * MAGI2.expert_hidden;
+        let channel_scales = size_of::<f32>() * (2 * MAGI2.expert_hidden + MAGI2.expert_dim);
+        let relative_scales = match self {
+            Self::Signed => 0,
+            Self::Codebook => elements / 16,
+        };
+        elements / 2 + channel_scales + relative_scales
     }
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "format")]
+enum Layout {
+    #[serde(rename = "convrot_w4a4")]
+    Signed { quant_group_size: usize },
+    #[serde(rename = "asym_w4a8_int8")]
+    Codebook { group_size: usize },
+}
+
+#[derive(Deserialize)]
 struct Quant {
-    format: String,
+    #[serde(flatten)]
+    layout: Layout,
     convrot: bool,
     convrot_groupsize: usize,
-    quant_group_size: usize,
     num_experts: Option<usize>,
 }
 
@@ -175,12 +233,14 @@ struct Index {
 
 pub struct Model {
     pub arch: Architecture,
+    pub encoding: Encoding,
     pub adapters: Shard,
     pub layers: Vec<Shard>,
 }
 
 #[derive(Serialize)]
 pub struct Report {
+    encoding: Encoding,
     layers: usize,
     routed_layers: usize,
     heads: usize,
@@ -202,6 +262,7 @@ impl Model {
         );
         let Index { weight_map } = serde_json::from_reader(&mut index)?;
         let mut groups = vec![BTreeSet::new(); arch.layers + 1];
+        let mut encoding = None;
         let mut seen = BTreeSet::new();
         for (key, name) in &weight_map {
             ensure!(
@@ -244,13 +305,18 @@ impl Model {
             if slot == 0 {
                 arch.validate_adapters(&shard)?;
             } else {
-                arch.validate_layer(&shard, slot - 1)?;
+                let layout = arch.validate_layer(&shard, slot - 1)?;
+                ensure!(
+                    *encoding.get_or_insert(layout) == layout,
+                    "different ConvRot layouts across shards, including {name}"
+                );
             }
             shards.push(shard);
         }
         let adapters = shards.remove(0);
         Ok(Self {
             arch,
+            encoding: encoding.context("missing checkpoint layers")?,
             adapters,
             layers: shards,
         })
@@ -259,6 +325,7 @@ impl Model {
     pub fn report(&self) -> Report {
         let shards = std::iter::once(&self.adapters).chain(&self.layers);
         Report {
+            encoding: self.encoding,
             layers: self.layers.len(),
             routed_layers: self.arch.layers - 2 * self.arch.outer,
             heads: self.arch.heads,

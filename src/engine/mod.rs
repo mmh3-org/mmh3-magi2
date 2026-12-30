@@ -22,10 +22,20 @@ use crate::{
     model::Model,
     shard::{self, Shard},
 };
-use int4::{RawSlotPool, Weights, mpp_w4a8_eligible};
+use int4::{RawSlotPool, Weights, has_magi2_experts};
 use layer::{Layer, Sequence};
 
 const BLOCK_ROWS: i32 = 2048;
+
+type Kernel =
+    std::cell::RefCell<Box<dyn FnMut(&[Array]) -> Result<Array, mlx_rs::error::Exception>>>;
+
+fn pointwise(f: fn(&[Array]) -> Result<Array, mlx_rs::error::Exception>) -> Kernel {
+    // Only the tile lengths change. Reuse MLX's compiled graph across full and partial tiles.
+    let graph = move |inputs: &[Array]| f(inputs).map(|y| vec![y]);
+    let mut run = mlx_rs::transforms::compile::compile(graph, true);
+    std::cell::RefCell::new(Box::new(move |inputs| Ok(run(inputs)?.remove(0))))
+}
 
 fn row_blocks(count: i32, f: impl Fn(Range<i32>) -> Result<Array>) -> Result<Array> {
     let mut blocks = Vec::new();
@@ -195,7 +205,7 @@ fn run_layer(
     plan: &Plan,
     seq: &Sequence,
     caches: &mut [cache::LayerCache],
-    pool: Option<&RawSlotPool>,
+    pool: Option<&mut RawSlotPool>,
     step: (u16, Instant),
     index: usize,
     hidden: Array,
@@ -237,23 +247,28 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
     let fixed = state.first.as_ref().map_or(0, |x| x.shape()[0]);
     // Pin dense weights in unified memory only when the user opts into RAM caching; keeping
     // them streamed avoids ~12.5 GiB of persistent MLX allocations and prevents VM compression.
+    let signed = model.encoding == crate::model::Encoding::Signed;
+    let streamable = signed && !plan.mlx_experts && has_magi2_experts(model.arch);
     let cache_dense = plan.steps > 1 && plan.ram_cache_layers > 0;
     let mut pinned_routed = 0usize;
     let mut caches: Vec<cache::LayerCache> = (0..model.layers.len())
         .map(|idx| {
-            let pin =
-                if cache_dense && model.arch.routed(idx) && pinned_routed < plan.ram_cache_layers {
-                    pinned_routed += 1;
-                    true
-                } else {
-                    false
-                };
+            let pin = if cache_dense
+                && streamable
+                && model.arch.routed(idx)
+                && pinned_routed < plan.ram_cache_layers
+            {
+                pinned_routed += 1;
+                true
+            } else {
+                false
+            };
             cache::LayerCache::new(cache_dense, pin)
         })
         .collect();
     let has_unpinned_routed =
         (0..model.layers.len()).any(|idx| model.arch.routed(idx) && !caches[idx].pin_moe);
-    let slot_pool = if has_unpinned_routed && mpp_w4a8_eligible(model.arch) {
+    let mut slot_pool = if has_unpinned_routed && streamable {
         let cap = io_plan::pool_capacity(8, 4, 4).expect("valid slot pool capacity");
         Some(RawSlotPool::new(model.arch, plan.experts_per_batch, cap)?)
     } else {
@@ -286,7 +301,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                     plan,
                     &seq,
                     &mut caches,
-                    slot_pool.as_ref(),
+                    slot_pool.as_mut(),
                     (i, start),
                     index,
                     hidden,
@@ -300,7 +315,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                     plan,
                     &seq,
                     &mut caches,
-                    slot_pool.as_ref(),
+                    slot_pool.as_mut(),
                     (i, start),
                     index,
                     hidden,
@@ -347,7 +362,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                         plan,
                         &seq,
                         &mut caches,
-                        slot_pool.as_ref(),
+                        slot_pool.as_mut(),
                         (i, start),
                         index,
                         hidden,
@@ -369,7 +384,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                     plan,
                     &seq,
                     &mut caches,
-                    slot_pool.as_ref(),
+                    slot_pool.as_mut(),
                     (i, start),
                     index,
                     hidden,
@@ -398,6 +413,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
 }
 
 pub fn sample(model: &Model, plan: &Plan, input: &Path, out: &mut impl Write) -> Result<()> {
+    plan.validate_encoding(model.encoding)?;
     let mut state = State::read(input, plan, model)?;
     let previous = memory::set_cache_limit(4 * 1024 * 1024 * 1024)?;
     let result = denoise(model, plan, &mut state).and_then(|()| state.write(plan, out));

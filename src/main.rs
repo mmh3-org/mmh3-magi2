@@ -25,7 +25,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Action {
     /// Estimate clip geometry and the packed weight budget without opening files.
-    Plan(clip::Request),
+    Plan {
+        #[command(flatten)]
+        clip: clip::Request,
+        #[arg(long, value_enum, default_value = "signed")]
+        encoding: model::Encoding,
+    },
     /// Check the 41 local shards and their tensor metadata before inference.
     Check {
         #[arg(long)]
@@ -54,7 +59,10 @@ enum Action {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Action::Plan(req) => println!("{}", serde_json::to_string_pretty(&req.plan()?)?),
+        Action::Plan { clip, encoding } => println!(
+            "{}",
+            serde_json::to_string_pretty(&clip.plan()?.report(encoding)?)?
+        ),
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
         Action::Weights(args) => args.run()?,
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]

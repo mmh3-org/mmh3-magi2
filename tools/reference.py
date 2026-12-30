@@ -43,8 +43,68 @@ def architecture():
     )
 
 
-def parameters(module, prefix):
+def codebook_auxiliary(shape, index):
+    levels = torch.tensor(
+        [
+            0.0,
+            0.5,
+            -0.75,
+            1.25,
+            -1.5,
+            2.0,
+            -2.5,
+            3.25,
+            -4.0,
+            5.5,
+            -6.75,
+            8.0,
+            -10.25,
+            12.5,
+            -14.75,
+            32.0,
+        ],
+        dtype=torch.float32,
+    ).roll(index)
+    relative_levels = torch.tensor(
+        [
+            0.0625,
+            0.09375,
+            0.125,
+            0.1875,
+            0.25,
+            0.375,
+            0.5,
+            0.625,
+            0.75,
+            1.0,
+            1.5,
+            2.0,
+            3.0,
+            4.0,
+            8.0,
+            12.0,
+        ],
+        dtype=torch.float32,
+    )
+    relative_shape = (*shape[:-1], shape[-1] // 16)
+    relative_index = torch.arange(torch.Size(relative_shape).numel())
+    relative = relative_levels[
+        (relative_index * 5 + relative_index // relative_shape[-1] * 3 + index * 7)
+        % relative_levels.numel()
+    ].reshape(relative_shape)
+    channel_shape = shape[:-1]
+    channel_index = torch.arange(torch.Size(channel_shape).numel())
+    channel = 0.0002 + 0.0006 * ((channel_index * 7 + index * 3) % 17).float() / 16
+    return (
+        levels.contiguous(),
+        channel.reshape(channel_shape).contiguous(),
+        relative.to(torch.float8_e4m3fn).contiguous(),
+    )
+
+
+def parameters(module, prefix, codebook=False):
     tensors = {}
+    matrix_index = 0
     for name, param in module.state_dict().items():
         key = prefix + name
         if param.dtype == torch.float32:
@@ -58,12 +118,20 @@ def parameters(module, prefix):
             continue
         assert param.dtype == torch.bfloat16
         key = key.removesuffix(".weight")
-        meta = dict(
-            format="convrot_w4a4",
-            convrot=True,
-            convrot_groupsize=256,
-            quant_group_size=64,
-        )
+        if codebook:
+            meta = dict(
+                format="asym_w4a8_int8",
+                group_size=16,
+                convrot=True,
+                convrot_groupsize=256,
+            )
+        else:
+            meta = dict(
+                format="convrot_w4a4",
+                convrot=True,
+                convrot_groupsize=256,
+                quant_group_size=64,
+            )
         if param.ndim == 3:
             meta["num_experts"] = param.shape[0]
         tensors[key + ".comfy_quant"] = torch.tensor(
@@ -71,20 +139,29 @@ def parameters(module, prefix):
         )
         shape = (*param.shape[:-1], param.shape[-1] // 2)
         tensors[key + ".weight"] = torch.randint(-128, 128, shape, dtype=torch.int8)
+        if codebook:
+            levels, channel, relative = codebook_auxiliary(param.shape, matrix_index)
+            matrix_index += 1
+            tensors[key + ".weight_codebook"] = levels
+            tensors[key + ".weight_s_channel"] = channel
+            tensors[key + ".weight_s_rel"] = relative
+            continue
         tensors[key + ".weight_scale"] = (0.5 + torch.rand(param.shape[:-1])) / 256
     return tensors
 
 
-def make_checkpoint(root, arch, write_shard=save_file):
+def make_checkpoint(root, arch, write_shard=save_file, *, codebook=False):
     with torch.device("meta"):
         net = model.Magi2Transformer(arch)
-    tensors = parameters(net.pre_adapter, "pre_adapter.") | parameters(
-        net.post_adapter, "post_adapter."
-    )
+    tensors = parameters(
+        net.pre_adapter, "pre_adapter.", codebook=codebook
+    ) | parameters(net.post_adapter, "post_adapter.", codebook=codebook)
     index = {}
     for i in range(-1, arch.num_layers):
         if i >= 0:
-            tensors = parameters(net.block.layers[i], f"block.layers.{i}.")
+            tensors = parameters(
+                net.block.layers[i], f"block.layers.{i}.", codebook=codebook
+            )
         name = f"part-{i + 1}.safetensors"
         write_shard(tensors, root / name)
         index.update(dict.fromkeys(tensors, name))
@@ -149,14 +226,27 @@ def expert(root):
     prefix = "block.layers.2.mlp.moe_mlp."
     tensors = {}
     with safe_open(os.environ["MAGI2_EXPERT_SHARD"], framework="pt") as reader:
+        codebook = prefix + "W_gate_up.weight_codebook" in reader.keys()
+        fmt = "asym_w4a8_int8" if codebook else "convrot_w4a4"
+        parts = (
+            ["weight", "weight_s_rel", "weight_s_channel", "weight_codebook"]
+            if codebook
+            else ["weight", "weight_scale"]
+        )
         for name in ["W_gate_up", "W_down"]:
-            for suffix in [".weight", ".weight_scale"]:
-                key = name + suffix
-                tensors[key] = reader.get_slice(prefix + key)[:1].contiguous()
+            for part in parts:
+                key = f"{name}.{part}"
+                if part == "weight_codebook":
+                    tensors[key] = reader.get_tensor(prefix + key)
+                else:
+                    tensors[key] = reader.get_slice(prefix + key)[:1].contiguous()
 
     def project(x, name):
-        pair = [tensors[name + suffix][0] for suffix in [".weight", ".weight_scale"]]
-        return weights.rotate(x) @ weights.unpack("convrot_w4a4", pair).T
+        data = [tensors[f"{name}.{part}"] for part in parts]
+        matrix = weights.unpack(fmt, data)[0]
+        if codebook:
+            tensors[name + ".expanded"] = matrix.float()
+        return weights.rotate(x) @ matrix.T
 
     x = torch.randn(17, 512).bfloat16()
     hidden = model.swiglu7(project(x, "W_gate_up")).bfloat16()
@@ -166,11 +256,11 @@ def expert(root):
 
 
 @torch.inference_mode()
-def main(root):
+def main(root, codebook=False):
     torch.set_num_threads(2)
     torch.manual_seed(104729)
     arch = architecture()
-    make_checkpoint(root, arch)
+    make_checkpoint(root, arch, codebook=codebook)
     swap = weights.Swap(experts_per_batch=3, prefetch=False, fast_grouped_mm=False)
     net = stream.StreamingTransformer(
         root, swap, "cpu", lambda: None, lambda: None, cfg=arch
@@ -185,4 +275,4 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), "--codebook" in sys.argv[2:])

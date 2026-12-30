@@ -58,10 +58,11 @@ runCommand "magi2-verify-routes"
     verify_crate magi2_tiles ${source}/tiles.rs tiles.json \
       plan_tiles band_swizzle band_unswizzle band_swizzle_is_bijection
     verify_crate magi2_nibble ${source}/nibble.rs nibble.json \
-      direct_signed_nibble signed_nibble_matches_xor_affine
+      direct_signed_nibble signed_nibble_matches_xor_affine halfword_nibble_matches_xor_affine
     verify_crate magi2_io_plan ${source}/io_plan.rs io_plan.json \
       "ReadWorkers::take_slot" plan_readers fits_ram_budget can_skip_step \
-      slot_exclusivity gpu_must_release_before_worker_rewrite pool_capacity bucket_rows
+      slot_exclusivity gpu_must_release_before_worker_rewrite pool_capacity bucket_rows \
+      vector_tail_rows full_chunk_takes_matrix page_shift page_word_shift page_parts
 
     jq -s '{
       routes: .[0]."verification-results",

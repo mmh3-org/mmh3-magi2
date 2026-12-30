@@ -81,6 +81,31 @@ pub(crate) const fn xor_affine_nibble(word: u32, idx: u8) -> i8 {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    // The BF16 kernel reads each little-endian word as two groups of four lanes.
+    proof fn halfword_nibble_matches_xor_affine(word: u32, idx: u8)
+        requires idx < 8,
+        ensures ({
+            let half = (word >> (((idx >> 2u8) * 16u8) as u32)) as u16;
+            let lane = ((idx & 3u8) * 4u8) as u16;
+            let value = ((half ^ 0x8888u16) >> lane) & 0x0fu16;
+            &&& lane <= 12u16
+            &&& value <= 15u16
+            &&& (value as int) - 8 == xor_affine_nibble_spec(word, idx)
+        }),
+    {
+        let half = (word >> (((idx >> 2u8) * 16u8) as u32)) as u16;
+        let lane = ((idx & 3u8) * 4u8) as u16;
+        let value = ((half ^ 0x8888u16) >> lane) & 0x0fu16;
+        let whole = ((word ^ 0x8888_8888u32) >> ((idx * 4u8) as u32)) & 0x0fu32;
+        assert(lane <= 12u16 && value <= 15u16 && value as u32 == whole) by (bit_vector)
+            requires
+                idx < 8u8,
+                half == (word >> (((idx >> 2u8) * 16u8) as u32)) as u16,
+                lane == ((idx & 3u8) * 4u8) as u16,
+                value == (((half ^ 0x8888u16) >> lane) & 0x0fu16),
+                whole == (((word ^ 0x8888_8888u32) >> ((idx * 4u8) as u32)) & 0x0fu32);
+    }
+
     /// Bit-vector proof across all 2^32 words and all 8 nibble positions:
     /// direct two's-complement shift-unpack in Metal registers is bit-identical to
     /// XORing by `0x8888_8888` on CPU and subtracting 8 in MLX affine dequantization.

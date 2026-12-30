@@ -145,3 +145,55 @@ fn fast_is_an_explicit_ten_step_alternative() {
         assert!(!magi(&["plan", "--fast", "--steps", flag]).status.success());
     }
 }
+
+#[test]
+fn reduced_precision_is_independent_of_the_sampler() {
+    for args in [&[][..], &["--fast"], &["--step-cache", "0.22"]] {
+        assert!(plan(args).get("w4a8").is_none());
+    }
+    let p = plan(&["--w4a8"]);
+    assert_eq!(p["w4a8"], true);
+    assert_eq!(p["steps"], 16);
+    assert!(p.get("fast").is_none());
+}
+
+#[test]
+fn original_mlx_experts_are_selectable() {
+    let p = plan(&["--mlx-experts"]);
+    assert_eq!(p, plan(&["--mlx-experts", "--ram-cache-layers", "0"]));
+    assert_eq!(p["mlx_experts"], true);
+    assert_eq!(p["steps"], 16);
+    assert!(!magi(&["plan", "--mlx-experts", "--w4a8"]).status.success());
+    assert!(
+        !magi(&["plan", "--mlx-experts", "--ram-cache-layers", "1"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn codebook_scales_are_budgeted_independently_of_activation_quantisation() {
+    let normal = plan(&[]);
+    let book = plan(&["--encoding", "codebook"]);
+    assert_eq!(normal["encoding"], "signed");
+    assert_eq!(book["encoding"], "codebook");
+    assert_eq!(
+        book["packed_expert_batch_bytes"],
+        16 * (1_591_296 + 196_608)
+    );
+    assert_eq!(book["transformer_bytes"], 274_976_763_040_u64);
+    assert_eq!(
+        book["uncached_bytes_for_all_steps"],
+        16 * 274_976_763_040_u64
+    );
+    assert_eq!(book["frames"], normal["frames"]);
+    assert_eq!(book["steps"], 16);
+    for incompatible in [
+        &["--w4a8"][..],
+        &["--ram-cache-layers", "1"],
+        &["--mlx-experts"],
+    ] {
+        let cmd = [&["plan", "--encoding", "codebook"][..], incompatible].concat();
+        assert!(!magi(&cmd).status.success());
+    }
+}

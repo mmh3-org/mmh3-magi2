@@ -1,15 +1,20 @@
 use std::ops::Range;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use mlx_rs::{
-    Array, Dtype,
+    Array, ArrayElement, Dtype,
+    error::Exception,
     ops::{self, GatherQmmOptions, QuantizedMatmulOptions, indexing::IndexOp},
 };
 
+use super::io_plan::{PAGE_BYTES, page_word_shift};
 use super::kernels::{
     dequant_signed_int4, fast_convrot, fused_convrot_blk256_i8, mpp_w4a8_blk_dense,
 };
-use crate::{model::Architecture, shard::Shard};
+use crate::{
+    model::Architecture,
+    shard::{self, Shard},
+};
 
 pub struct Weights<'a> {
     pub shard: &'a Shard,
@@ -44,7 +49,6 @@ impl Weights<'_> {
         Ok(DenseInt4 { codes, scales })
     }
 
-    #[allow(dead_code)]
     pub fn matrix(&self, key: &str, range: Range<usize>) -> Result<Int4> {
         self.read_matrix(key, range)?.upload()
     }
@@ -55,56 +59,52 @@ impl Weights<'_> {
         let mut d = dims(shape);
         d[0] = range.len() as i32;
         let words = self.shard.words(&name, range.clone())?;
+        let book = format!("{name}_codebook");
+        if self.shard.contains(&book) {
+            let levels = self.shard.floats(&book, 0..16)?;
+            let channel = self
+                .shard
+                .floats(&format!("{name}_s_channel"), range.clone())?;
+            let relative = self.shard.bytes(&format!("{name}_s_rel"), range)?;
+            let table = codebook_table(&levels)?;
+            return Ok(Packed::Codebook {
+                words,
+                channel,
+                relative,
+                table,
+                shape: d,
+            });
+        }
         let scales = self.shard.floats(&format!("{name}_scale"), range)?;
         Packed::new(words, scales, d)
     }
 
-    pub(super) fn read_raw_into(
-        &self,
-        key: &str,
-        range: Range<usize>,
-        pad_rows: usize,
-        words: &mut Vec<u32>,
-        scales: &mut Vec<f32>,
-    ) -> Result<RawShape> {
+    pub fn raw_matrix(&self, key: &str, range: Range<usize>) -> Result<RawInt4> {
         let name = format!("{}{key}.weight", self.prefix);
-        let shape = self.shard.shape(&name)?;
-        let mut d = dims(shape);
-        let actual = range.len();
-        let rows = pad_rows.max(actual);
-        d[0] = rows as i32;
-        let last = d.len() - 1;
-        ensure!(
-            d[last] % 32 == 0,
-            "ConvRot rows require a multiple of 64 input channels"
-        );
-        self.shard.read_words_into(&name, range.clone(), words)?;
+        let mut shape = dims(self.shard.shape(&name)?);
+        let last = shape.len() - 1;
+        shape[0] = range.len() as i32;
+        ensure!(shape[last] % 4 == 0, "unaligned signed INT4 words");
+        shape[last] /= 4;
+        let mut words = Vec::new();
         self.shard
-            .read_floats_into(&format!("{name}_scale"), range, scales)?;
-        if rows > actual {
-            let w_per_row = words.len() / actual;
-            let s_per_row = scales.len() / actual;
-            words.resize(w_per_row * rows, 0);
-            scales.resize(s_per_row * rows, 0.0);
-        }
-        let scale_shape = d[..last].to_vec();
-        d[last] /= 4;
-        Ok(RawShape {
-            code_shape: d,
-            scale_shape,
+            .read_words_into(&name, range.clone(), &mut words)?;
+        let scales = self.shard.floats(&format!("{name}_scale"), range)?;
+        Ok(RawInt4 {
+            codes: Array::from_slice(&words, &shape),
+            scales: Array::from_slice(&scales, &shape[..last]),
         })
     }
 
-    pub fn raw_matrix(&self, key: &str, range: Range<usize>) -> Result<RawInt4> {
-        let mut words = Vec::new();
-        let mut scales = Vec::new();
-        let len = range.len();
-        let shape = self.read_raw_into(key, range, len, &mut words, &mut scales)?;
-        Ok(RawInt4::upload_from(&words, &scales, &shape))
-    }
-
+    /// # Safety
+    /// The calling worker must own the slot exclusively until the read returns.
+    /// No CPU or GPU operation may read or write its storage during that interval.
     #[allow(unsafe_code)]
-    pub(crate) fn read_raw_into_slot(&self, range: Range<usize>, ptrs: SlotPtrs) -> Result<()> {
+    pub(super) unsafe fn read_raw_into_slot(
+        &self,
+        range: Range<usize>,
+        ptrs: &SlotPtrs,
+    ) -> Result<()> {
         let up_w_name = format!("{}mlp.moe_mlp.W_gate_up.weight", self.prefix);
         let up_s_name = format!("{}mlp.moe_mlp.W_gate_up.weight_scale", self.prefix);
         let dn_w_name = format!("{}mlp.moe_mlp.W_down.weight", self.prefix);
@@ -119,18 +119,16 @@ impl Weights<'_> {
                 std::slice::from_raw_parts_mut(ptrs.dn_s_ptr, ptrs.dn_s_len),
             )
         };
-        let _ = self
-            .shard
-            .read_words_exact_into_bytes(&up_w_name, range.clone(), up_w)?;
+        self.shard
+            .read_into_slot(&up_w_name, shard::Dtype::I8, range.clone(), up_w)?;
         let up_s_bytes =
             self.shard
-                .read_floats_exact_into_bytes(&up_s_name, range.clone(), up_s)?;
-        let _ = self
-            .shard
-            .read_words_exact_into_bytes(&dn_w_name, range.clone(), dn_w)?;
+                .read_into_slot(&up_s_name, shard::Dtype::F32, range.clone(), up_s)?;
+        self.shard
+            .read_into_slot(&dn_w_name, shard::Dtype::I8, range.clone(), dn_w)?;
         let dn_s_bytes = self
             .shard
-            .read_floats_exact_into_bytes(&dn_s_name, range, dn_s)?;
+            .read_into_slot(&dn_s_name, shard::Dtype::F32, range, dn_s)?;
         ensure!(
             bytemuck::cast_slice::<u8, f32>(&up_s[..up_s_bytes])
                 .iter()
@@ -147,14 +145,11 @@ impl Weights<'_> {
     }
 }
 
-pub(crate) const fn mpp_w4a8_eligible(arch: Architecture) -> bool {
-    arch.expert_dim >= 512
-        && arch.expert_dim.is_multiple_of(256)
-        && arch.expert_hidden.is_multiple_of(256)
+pub(crate) const fn has_magi2_experts(arch: Architecture) -> bool {
+    arch.expert_dim == 512 && arch.expert_hidden == 2048
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SlotPtrs {
+pub(super) struct SlotPtrs {
     up_w_ptr: *mut u8,
     up_w_len: usize,
     up_s_ptr: *mut u8,
@@ -165,11 +160,8 @@ pub(crate) struct SlotPtrs {
     dn_s_len: usize,
 }
 
-// SAFETY: Access to each slot's raw pointers is serialised by the verified SlotState
-// protocol: only one worker holds a slot while writing, and the GPU only reads it while
-// checked in after a Release->Acquire channel handoff.
-#[allow(unsafe_code)]
-unsafe impl Send for SlotPtrs {}
+// Workers borrow these addresses from the pool for the duration of a scoped
+// thread. All dereferences require exclusive slot ownership.
 #[allow(unsafe_code)]
 unsafe impl Sync for SlotPtrs {}
 
@@ -177,61 +169,120 @@ pub(crate) struct RawSlot {
     pub up: RawInt4,
     pub dn: RawInt4,
     ptrs: SlotPtrs,
+    buffers: [Array; 2],
 }
 
-/// Persistent ring pool of fixed-size Metal shared buffers for zero-copy NVMe -> GPU MoE streaming.
+/// A streaming layer reuses a small ring. A pinned layer keeps one slot per window.
 pub(crate) struct RawSlotPool {
     slots: Vec<RawSlot>,
     batch: usize,
+    offsets: Option<[usize; 2]>,
+}
+
+fn code_view(buffer: &Array, shape: &[i32], offset: usize) -> Result<Array> {
+    buffer.eval()?;
+    let address = u32::array_data(buffer);
+    ensure!(!address.is_null(), "missing packed weight storage");
+    let start = page_word_shift(offset, address as usize) as i32;
+    let end = start + shape.iter().product::<i32>();
+    let view = buffer.index(start..end).reshape(shape)?;
+    view.eval()?;
+    Ok(view)
+}
+
+fn allocate_codes(zeros: &[u32], shape: &[i32]) -> Result<(Array, Array)> {
+    let words = shape.iter().product::<i32>() + (PAGE_BYTES / size_of::<u32>()) as i32;
+    let buffer = Array::from_slice(&zeros[..words as usize], &[words]);
+    let view = code_view(&buffer, shape, 0)?;
+    Ok((buffer, view))
 }
 
 impl RawSlotPool {
+    pub(super) fn align(&mut self, weights: &Weights<'_>) -> Result<()> {
+        let mut offsets = [0, 0];
+        for (off, name) in offsets.iter_mut().zip(["W_gate_up", "W_down"]) {
+            *off = weights
+                .shard
+                .page_offset(&format!("{}mlp.moe_mlp.{name}.weight", weights.prefix))?;
+        }
+        if self.offsets == Some(offsets) {
+            return Ok(());
+        }
+        for slot in &mut self.slots {
+            slot.up.codes = code_view(&slot.buffers[0], slot.up.codes.shape(), offsets[0])?;
+            slot.dn.codes = code_view(&slot.buffers[1], slot.dn.codes.shape(), offsets[1])?;
+            slot.ptrs.up_w_ptr = u32::array_data(&slot.up.codes).cast_mut().cast();
+            slot.ptrs.dn_w_ptr = u32::array_data(&slot.dn.codes).cast_mut().cast();
+            ensure!(
+                !slot.ptrs.up_w_ptr.is_null() && !slot.ptrs.dn_w_ptr.is_null(),
+                "missing packed weight view"
+            );
+        }
+        self.offsets = Some(offsets);
+        Ok(())
+    }
+
     pub(crate) fn new(arch: Architecture, batch: usize, n_slots: usize) -> Result<Self> {
+        Self::allocate(arch, batch, n_slots, false)
+    }
+
+    pub(crate) fn pinned(arch: Architecture, batch: usize) -> Result<Self> {
+        ensure!(batch > 0);
+        Self::allocate(arch, batch, arch.heads * arch.experts.div_ceil(batch), true)
+    }
+
+    fn allocate(arch: Architecture, batch: usize, n_slots: usize, resident: bool) -> Result<Self> {
         ensure!(
-            mpp_w4a8_eligible(arch) && batch > 0 && n_slots > 0,
+            has_magi2_experts(arch) && batch > 0 && n_slots > 0,
             "invalid RawSlotPool parameters"
         );
-        let b = batch as i32;
-        let h2 = (2 * arch.expert_hidden) as i32;
-        let d = arch.expert_dim as i32;
-        let d8 = d / 8;
-        let h8 = (arch.expert_hidden / 8) as i32;
-
-        let up_w_shape = [b, h2, d8];
-        let up_s_shape = [b, h2];
-        let dn_w_shape = [b, d, h8];
-        let dn_s_shape = [b, d];
-
-        let zero_up_w = vec![0u32; batch * 2 * arch.expert_hidden * (arch.expert_dim / 8)];
-        let zero_up_s = vec![0f32; batch * 2 * arch.expert_hidden];
-        let zero_dn_w = vec![0u32; batch * arch.expert_dim * (arch.expert_hidden / 8)];
-        let zero_dn_s = vec![0f32; batch * arch.expert_dim];
-
         let mut slots = Vec::with_capacity(n_slots);
-        for _ in 0..n_slots {
-            let up_codes = Array::from_slice(&zero_up_w, &up_w_shape);
-            let up_scales = Array::from_slice(&zero_up_s, &up_s_shape);
-            let dn_codes = Array::from_slice(&zero_dn_w, &dn_w_shape);
-            let dn_scales = Array::from_slice(&zero_dn_s, &dn_s_shape);
-            up_codes.eval()?;
+        let windows = arch.experts.div_ceil(batch);
+        let codes =
+            vec![0u32; batch * 2 * arch.expert_hidden * arch.expert_dim / 8 + PAGE_BYTES / 4];
+        let scales = vec![0f32; batch * 2 * arch.expert_hidden];
+        for slot in 0..n_slots {
+            let b = if resident {
+                batch.min(arch.experts - (slot % windows) * batch)
+            } else {
+                batch
+            } as i32;
+            let h2 = (2 * arch.expert_hidden) as i32;
+            let d = arch.expert_dim as i32;
+            let d8 = d / 8;
+            let h8 = (arch.expert_hidden / 8) as i32;
+
+            let up_w_shape = [b, h2, d8];
+            let up_s_shape = [b, h2];
+            let dn_w_shape = [b, d, h8];
+            let dn_s_shape = [b, d];
+
+            let (up_buffer, up_codes) = allocate_codes(&codes, &up_w_shape)?;
+            let up_scales = Array::from_slice(&scales[..(b * h2) as usize], &up_s_shape);
+            let (dn_buffer, dn_codes) = allocate_codes(&codes, &dn_w_shape)?;
+            let dn_scales = Array::from_slice(&scales[..(b * d) as usize], &dn_s_shape);
             up_scales.eval()?;
-            dn_codes.eval()?;
             dn_scales.eval()?;
 
-            let uw = up_codes.try_as_slice::<u32>()?;
-            let us = up_scales.try_as_slice::<f32>()?;
-            let dw = dn_codes.try_as_slice::<u32>()?;
-            let ds = dn_scales.try_as_slice::<f32>()?;
+            // MLX owns these fresh contiguous buffers. Derive raw pointers from the
+            // allocation directly, never by casting a shared Rust slice to writable.
             let ptrs = SlotPtrs {
-                up_w_ptr: uw.as_ptr().cast_mut().cast::<u8>(),
-                up_w_len: std::mem::size_of_val(uw),
-                up_s_ptr: us.as_ptr().cast_mut().cast::<u8>(),
-                up_s_len: std::mem::size_of_val(us),
-                dn_w_ptr: dw.as_ptr().cast_mut().cast::<u8>(),
-                dn_w_len: std::mem::size_of_val(dw),
-                dn_s_ptr: ds.as_ptr().cast_mut().cast::<u8>(),
-                dn_s_len: std::mem::size_of_val(ds),
+                up_w_ptr: u32::array_data(&up_codes).cast_mut().cast(),
+                up_w_len: up_codes.nbytes(),
+                up_s_ptr: f32::array_data(&up_scales).cast_mut().cast(),
+                up_s_len: up_scales.nbytes(),
+                dn_w_ptr: u32::array_data(&dn_codes).cast_mut().cast(),
+                dn_w_len: dn_codes.nbytes(),
+                dn_s_ptr: f32::array_data(&dn_scales).cast_mut().cast(),
+                dn_s_len: dn_scales.nbytes(),
             };
+            ensure!(
+                !ptrs.up_w_ptr.is_null()
+                    && !ptrs.up_s_ptr.is_null()
+                    && !ptrs.dn_w_ptr.is_null()
+                    && !ptrs.dn_s_ptr.is_null(),
+                "missing shared storage for expert weights"
+            );
             slots.push(RawSlot {
                 up: RawInt4 {
                     codes: up_codes,
@@ -242,9 +293,14 @@ impl RawSlotPool {
                     scales: dn_scales,
                 },
                 ptrs,
+                buffers: [up_buffer, dn_buffer],
             });
         }
-        Ok(Self { slots, batch })
+        Ok(Self {
+            slots,
+            batch,
+            offsets: None,
+        })
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -259,18 +315,13 @@ impl RawSlotPool {
         &self.slots[idx]
     }
 
-    pub(crate) fn ptrs(&self, idx: usize) -> SlotPtrs {
-        self.slots[idx].ptrs
+    pub(super) fn ptrs(&self, idx: usize) -> &SlotPtrs {
+        &self.slots[idx].ptrs
     }
 }
 
-pub(super) struct RawShape {
-    code_shape: Vec<i32>,
-    scale_shape: Vec<i32>,
-}
-
 /// Raw signed INT4 expert bank stored without CPU XOR or BF16 scale/bias expansion.
-/// Consumed directly by Metal 4 MPP W4A8 kernels (`nibble.rs` proves bit-equivalence).
+/// Both MPP paths consume these codes directly (`nibble.rs` proves bit-equivalence).
 #[derive(Clone)]
 pub struct RawInt4 {
     pub codes: Array,
@@ -278,19 +329,29 @@ pub struct RawInt4 {
 }
 
 impl RawInt4 {
-    pub(super) fn upload_from(words: &[u32], scales: &[f32], shape: &RawShape) -> Self {
-        Self {
-            codes: Array::from_slice(words, &shape.code_shape),
-            scales: Array::from_slice(scales, &shape.scale_shape),
-        }
+    fn affine_slice(&self, experts: Range<usize>) -> Result<Int4> {
+        let shape = self.codes.shape();
+        let n = shape[1] as usize;
+        let stride = n * shape[2] as usize;
+        let words =
+            &self.codes.try_as_slice::<u32>()?[experts.start * stride..experts.end * stride];
+        let scales = &self.scales.try_as_slice::<f32>()?[experts.start * n..experts.end * n];
+        Packed::new(
+            words.to_vec(),
+            scales.to_vec(),
+            vec![experts.len() as i32, shape[1], shape[2] * 4],
+        )?
+        .upload()
     }
 
-    pub fn slice(&self, range: Range<usize>) -> Result<Self> {
-        let r = range.start as i32..range.end as i32;
-        Ok(Self {
-            codes: self.codes.index(r.clone()),
-            scales: self.scales.index(r),
-        })
+    pub(super) fn vector_product(
+        &self,
+        input: &Array,
+        indices: &Array,
+        experts: Range<usize>,
+    ) -> Result<Array> {
+        self.affine_slice(experts)?
+            .project(input, Some(indices), false)
     }
 }
 
@@ -298,30 +359,73 @@ fn dims(shape: &[usize]) -> Vec<i32> {
     shape.iter().map(|&d| d as i32).collect()
 }
 
-#[inline]
-fn f32_to_bf16_bits(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let round = 0x7fffu32 + ((bits >> 16) & 1);
-    (bits.wrapping_add(round) >> 16) as u16
+pub(super) enum Precision {
+    Reference(Rotation),
+    W4A8,
 }
 
-#[allow(dead_code)]
-pub struct Rotation;
+impl Precision {
+    pub fn is_w4a8(&self) -> bool {
+        matches!(self, Self::W4A8)
+    }
+}
 
-#[allow(dead_code)]
+pub struct Rotation(Array);
+
 impl Rotation {
     pub fn new() -> Result<Self> {
-        Ok(Self)
+        let mut table = Vec::with_capacity(256 * 256);
+        for i in 0..256 {
+            for j in 0..256 {
+                let mut sign = 1.;
+                for shift in [0, 2, 4, 6] {
+                    if (((i ^ j) >> shift) & 3) == 3 {
+                        sign = -sign;
+                    }
+                }
+                table.push(sign / 16f32);
+            }
+        }
+        Ok(Self(
+            Array::from_slice(&table, &[256, 256]).as_dtype(Dtype::Bfloat16)?,
+        ))
     }
-
     pub fn apply(&self, x: &Array) -> Result<Array> {
-        fast_convrot(x)
+        ensure!(
+            x.shape().last().is_some_and(|n| n % 256 == 0),
+            "ConvRot needs groups of 256"
+        );
+        Ok(x.reshape(&[-1, 256])?.matmul(&self.0)?.reshape(x.shape())?)
     }
 }
 
-#[allow(dead_code)]
-pub fn swiglu_rotate(pair: &Array) -> Result<Array> {
-    super::kernels::fused_swiglu_convrot(pair)
+thread_local! {
+    static SWIGLU: super::Kernel = super::pointwise(activate);
+}
+
+fn activate(pair: &[Array]) -> Result<Array, Exception> {
+    let (gate, linear) = (&pair[0], &pair[1]);
+    let upper = Array::from_f32(7.);
+    let gate = ops::minimum(gate.as_type::<f32>()?, &upper)?;
+    let linear = ops::minimum(
+        ops::maximum(linear.as_type::<f32>()?, Array::from_f32(-7.))?,
+        &upper,
+    )?;
+    let sigmoid = ops::sigmoid(gate.multiply(Array::from_f32(1.702))?)?;
+    gate.multiply(sigmoid)?
+        .multiply(linear.add(Array::from_f32(1.))?)?
+        .as_dtype(Dtype::Bfloat16)
+}
+
+pub fn swiglu(pair: &Array) -> Result<Array> {
+    let mut shape = pair.shape().to_vec();
+    let last = shape.last_mut().unwrap();
+    let x = pair.reshape(&[-1, *last])?;
+    *last /= 2;
+    let gate = x.index((.., ..*last));
+    let linear = x.index((.., *last..));
+    let y = SWIGLU.with_borrow_mut(|f| f(&[gate, linear]))?;
+    Ok(y.reshape(&shape)?)
 }
 
 /// Compact signed INT4 stored in RAM; executes via Metal 4 MPP W4A8 or BF16 matmul fallback.
@@ -356,26 +460,57 @@ impl DenseInt4 {
     }
 }
 
-/// Unsigned affine INT4 for MLX `gather_qmm` (`group_size=128` when K % 128 == 0).
+/// MLX affine INT4 with the reference group size and BF16 scale rounding.
 #[derive(Clone)]
-pub struct Int4 {
-    codes: Array,
-    scale: Array,
-    bias: Array,
-    group_size: i32,
+pub enum Int4 {
+    Signed {
+        codes: Array,
+        scale: Array,
+        bias: Array,
+    },
+    Codebook(Array),
 }
 
-pub(super) struct Packed {
-    words: Vec<u32>,
-    scales_bf16: Vec<u16>,
-    biases_bf16: Vec<u16>,
-    code_shape: Vec<i32>,
-    scale_shape: Vec<i32>,
-    group_size: i32,
+pub(super) enum Packed {
+    Signed {
+        words: Vec<u32>,
+        scales: Vec<f32>,
+        shape: Vec<i32>,
+    },
+    Codebook {
+        words: Vec<u32>,
+        channel: Vec<f32>,
+        relative: Vec<u8>,
+        table: Vec<i8>,
+        shape: Vec<i32>,
+    },
+}
+
+fn codebook_table(levels: &[f32]) -> Result<Vec<i8>> {
+    ensure!(
+        levels.len() == 16 && levels.iter().all(|x| x.is_finite()),
+        "invalid MAGI-2 codebook"
+    );
+    // Positive E4M3FN and zero have 127 finite encodings. The checkpoint rounds
+    // the product to signed INT8 before multiplying by the channel scale.
+    let mut table = vec![0i8; 127 * 16];
+    for (byte, row) in table.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let e = (byte >> 3) as i32;
+        let fraction = (byte & 7) as f32;
+        let scale = if e == 0 {
+            fraction / 512.
+        } else {
+            (1. + fraction / 8.) * 2f32.powi(e - 7)
+        };
+        for (out, level) in row.iter_mut().zip(levels) {
+            *out = (scale * level).round_ties_even().clamp(-127., 127.) as i8;
+        }
+    }
+    Ok(table)
 }
 
 impl Packed {
-    fn new(mut words: Vec<u32>, scales: Vec<f32>, mut shape: Vec<i32>) -> Result<Self> {
+    fn new(mut words: Vec<u32>, scales: Vec<f32>, shape: Vec<i32>) -> Result<Self> {
         let last = shape.len() - 1;
         ensure!(
             shape[last] % 32 == 0,
@@ -385,89 +520,100 @@ impl Packed {
         for word in &mut words {
             *word ^= 0x8888_8888;
         }
-        let group_size = if shape[last] % 64 == 0 { 128 } else { 64 };
-        shape[last] /= 4;
-        let code_shape = shape.clone();
-        let groups = shape[last] / (group_size / 8);
-        shape[last] = groups;
-        let scale_shape = shape;
-
-        let g = groups as usize;
-        let total = scales.len() * g;
-        let mut scales_bf16 = Vec::with_capacity(total);
-        let mut biases_bf16 = Vec::with_capacity(total);
-        for &s in &scales {
-            let sb = f32_to_bf16_bits(s);
-            let bb = f32_to_bf16_bits(f32::from_bits(u32::from(sb) << 16) * -8.0);
-            for _ in 0..g {
-                scales_bf16.push(sb);
-                biases_bf16.push(bb);
-            }
-        }
-        Ok(Self {
+        Ok(Self::Signed {
             words,
-            scales_bf16,
-            biases_bf16,
-            code_shape,
-            scale_shape,
-            group_size,
+            scales,
+            shape,
         })
     }
 
     pub(super) fn upload(self) -> Result<Int4> {
-        let codes = Array::from_slice(&self.words, &self.code_shape);
-        let scale =
-            Array::from_slice(&self.scales_bf16, &self.scale_shape).view_dtype(Dtype::Bfloat16)?;
-        let bias =
-            Array::from_slice(&self.biases_bf16, &self.scale_shape).view_dtype(Dtype::Bfloat16)?;
-        Ok(Int4 {
-            codes,
-            scale,
-            bias,
-            group_size: self.group_size,
-        })
+        match self {
+            Self::Signed {
+                words,
+                scales,
+                mut shape,
+            } => {
+                let last = shape.len() - 1;
+                shape[last] /= 4;
+                let codes = Array::from_slice(&words, &shape);
+                let scales = Array::from_slice(&scales, &shape[..last]);
+                Int4::from_affine_codes(codes, &scales)
+            }
+            Self::Codebook {
+                words,
+                channel,
+                relative,
+                table,
+                mut shape,
+            } => {
+                let row = shape.last_mut().unwrap();
+                *row = row.checked_mul(2).context("codebook width overflow")?;
+                let values =
+                    super::kernels::expand_codebook(&words, &channel, &relative, &table, &shape)?;
+                let matrix = match values.ndim() {
+                    2 => values.transpose()?,
+                    3 => values.transpose_axes(&[0, 2, 1])?,
+                    _ => anyhow::bail!("invalid ConvRot matrix rank"),
+                };
+                Ok(Int4::Codebook(matrix))
+            }
+        }
     }
 }
 
 impl Int4 {
-    pub fn slice(&self, range: Range<usize>) -> Result<Self> {
-        let r = range.start as i32..range.end as i32;
-        Ok(Self {
-            codes: self.codes.index(r.clone()),
-            scale: self.scale.index(r.clone()),
-            bias: self.bias.index(r),
-            group_size: self.group_size,
-        })
+    fn from_affine_codes(codes: Array, scales: &Array) -> Result<Self> {
+        let mut shape = codes.shape().to_vec();
+        let last = shape.len() - 1;
+        shape[last] /= 8;
+        let scale = ops::broadcast_to(scales.expand_dims(-1)?, &shape)?
+            .as_dtype(Dtype::Bfloat16)?
+            .contiguous()?;
+        let bias = scale
+            .multiply(Array::from_f32(-8.))?
+            .as_dtype(Dtype::Bfloat16)?;
+        Ok(Self::Signed { codes, scale, bias })
     }
 
     pub fn forward(&self, x: &Array, indices: Option<&Array>) -> Result<Array> {
-        let out = match indices {
-            None => ops::quantized_matmul(
-                x,
-                &self.codes,
-                &self.scale,
-                &self.bias,
-                QuantizedMatmulOptions {
-                    transpose: true,
-                    group_size: Some(self.group_size),
-                    bits: Some(4),
-                    ..Default::default()
-                },
-            )?,
-            Some(ids) => ops::gather_qmm(
-                x,
-                &self.codes,
-                &self.scale,
-                &self.bias,
-                GatherQmmOptions {
-                    rhs_indices: Some(ids),
-                    sorted_indices: true,
-                    transpose: true,
-                    group_size: Some(self.group_size),
-                    bits: Some(4),
-                    ..Default::default()
-                },
-            )?,
+        self.project(x, indices, true)
+    }
+
+    fn project(&self, x: &Array, indices: Option<&Array>, sorted: bool) -> Result<Array> {
+        let out = match self {
+            Self::Codebook(matrix) => match indices {
+                None => x.matmul(matrix)?,
+                Some(ids) => ops::gather_mm(x, matrix, None, ids, true)?,
+            },
+            Self::Signed { codes, scale, bias } => match indices {
+                None => ops::quantized_matmul(
+                    x,
+                    codes,
+                    scale,
+                    bias,
+                    QuantizedMatmulOptions {
+                        transpose: true,
+                        group_size: Some(64),
+                        bits: Some(4),
+                        ..Default::default()
+                    },
+                )?,
+                Some(ids) => ops::gather_qmm(
+                    x,
+                    codes,
+                    scale,
+                    bias,
+                    GatherQmmOptions {
+                        rhs_indices: Some(ids),
+                        sorted_indices: sorted,
+                        transpose: true,
+                        group_size: Some(64),
+                        bits: Some(4),
+                        ..Default::default()
+                    },
+                )?,
+            },
         };
         Ok(out.as_dtype(Dtype::Bfloat16)?)
     }
@@ -477,6 +623,56 @@ impl Int4 {
 mod tests {
     use super::*;
     use crate::engine::kernels::fused_swiglu_convrot;
+
+    #[test]
+    fn codebook_decodes_subnormals_ties_and_saturation() -> Result<()> {
+        let levels = [
+            0.5, 1.5, 2.5, -0.5, -1.5, -2.5, 0.25, -0.25, 1., -1., 512., -512., 127.5, -127.5, 0.,
+            0.,
+        ];
+        let table = codebook_table(&levels)?;
+        let row = |v: usize| &table[16 * v..16 * v + 16];
+        assert_eq!(row(0), &[0; 16]);
+        assert_eq!(&row(1)[10..12], &[1, -1]);
+        assert_eq!(&row(7)[10..12], &[7, -7]);
+        assert_eq!(&row(8)[10..12], &[8, -8]);
+        assert_eq!(
+            row(56),
+            &[0, 2, 2, 0, -2, -2, 0, 0, 1, -1, 127, -127, 127, -127, 0, 0]
+        );
+        assert_eq!(&row(126)[6..10], &[112, -112, 127, -127]);
+        assert!(codebook_table(&levels[..15]).is_err());
+        assert!(codebook_table(&[f32::NAN; 16]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_relative_scales_and_shapes_fail_before_gpu_submission() {
+        for scale in [127u8, 128, 255] {
+            assert!(
+                crate::engine::kernels::expand_codebook(
+                    &[0; 2],
+                    &[1.],
+                    &[scale],
+                    &[0; 127 * 16],
+                    &[1, 16]
+                )
+                .is_err()
+            );
+        }
+        for shape in [&[0, 16][..], &[-1, -1, 16], &[1, 17], &[1, 1, 1, 16]] {
+            assert!(
+                crate::engine::kernels::expand_codebook(
+                    &[0; 2],
+                    &[1.],
+                    &[0],
+                    &[0; 127 * 16],
+                    shape
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     #[ignore = "uses the local Metal device"]

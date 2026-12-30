@@ -1,12 +1,83 @@
 #![allow(unsafe_code)]
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use mlx_rs::{
     Array, Dtype,
     fast::{
         MetalKernel, MetalKernelApplyOptions, MetalKernelOptions, MetalKernelOutput, TemplateArg,
     },
 };
+
+const CODEBOOK_EXPAND: &str = r#"
+    const uint i = thread_position_in_grid.x;
+    const uint row = thread_position_in_grid.y;
+    const uint groups = uint(rel_shape[1]);
+    const uint offset = row * groups + i;
+    const uint2 words = uint2(w[2 * offset], w[2 * offset + 1]);
+    const uint base = uint(rel[offset]) << 4;
+    const float scale = channel[row];
+    _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+        const ushort q=ushort(words[j>>1]>>((j & 1)*16));
+        bfloat4 bf;
+        _Pragma("clang loop unroll(full)") for (short t=0;t<4;++t) {
+            bf[t] = bfloat(float(lut[base+((q>>(4*t))&15)])*scale);
+        }
+        ((device bfloat4*)out)[offset*4+j]=bf;
+    }
+"#;
+
+thread_local! {
+    static K_CODEBOOK_EXPAND: MetalKernel = MetalKernel::new(
+        "magi2_codebook_expand", &["w","channel","rel","lut"], &["out"],
+        CODEBOOK_EXPAND, MetalKernelOptions {ensure_row_contiguous:true,..Default::default()}
+    ).expect("magi2_codebook_expand kernel");
+}
+
+pub(super) fn expand_codebook(
+    words: &[u32],
+    channel: &[f32],
+    relative: &[u8],
+    lut: &[i8],
+    shape: &[i32],
+) -> Result<Array> {
+    let (&width, head) = shape.split_last().context("missing codebook dimensions")?;
+    let rows = i32::try_from(channel.len())?;
+    let groups = width / 16;
+    ensure!(
+        matches!(shape.len(), 2 | 3)
+            && head.iter().all(|&n| n > 0)
+            && rows > 0
+            && groups > 0
+            && width % 16 == 0
+            && head.iter().try_fold(1i32, |a, &b| a.checked_mul(b)) == Some(rows)
+            && relative.len() == rows as usize * groups as usize
+            && words.len() == relative.len() * 2
+            && lut.len() == 127 * 16
+            && relative.len() <= i32::MAX as usize / 16,
+        "invalid codebook shape"
+    );
+    ensure!(
+        relative.iter().all(|&v| v < 127),
+        "invalid E4M3 codebook scale"
+    );
+    let packed = Array::from_slice(words, &[rows, groups * 2]);
+    let scales = Array::from_slice(channel, &[rows]);
+    let rel = Array::from_slice(relative, &[rows, groups]);
+    let table = Array::from_slice(lut, &[127, 16]);
+    let out = K_CODEBOOK_EXPAND.with(|kernel| unsafe {
+        kernel.apply(
+            &[&packed, &scales, &rel, &table],
+            &[MetalKernelOutput {
+                shape: shape.to_vec(),
+                dtype: Dtype::Bfloat16,
+            }],
+            (groups, rows, 1),
+            (groups.min(128), 1, 1),
+            MetalKernelApplyOptions::default(),
+        )
+    })?;
+    Ok(out.into_iter().next().unwrap())
+}
 
 const CONVROT_HELPER: &str = r#"
 inline void convrot256_simd(thread float v[8]) {
@@ -100,19 +171,151 @@ const FUSED_SWIGLU_CONVROT_SRC: &str = r#"
     *(device bfloat4*)(out + out_base + off1) = bfloat4(bfloat(v[4]), bfloat(v[5]), bfloat(v[6]), bfloat(v[7]));
 "#;
 
+const ROUTE_TOP_EIGHT: &str = r#"
+    const uint lane = thread_position_in_grid.x;
+    const uint row = thread_position_in_grid.y;
+    const uint head = thread_position_in_grid.z;
+    const size_t base = size_t(head) * logits_shape[1] + row;
+    uint keys[8];
+    float weights[8];
+    _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i) {
+        const uint expert = lane + 32 * i;
+        const float x = logits[base * 256 + expert];
+        const float y = 1.0f / (1.0f + metal::exp(metal::abs(x)));
+        const float raw = x < 0 ? y : 1.0f - y;
+        weights[i] = raw;
+        // Order finite IEEE values monotonically, put NaNs last and leave zero for consumed entries.
+        const uint word = as_type<uint>(raw + bias[head * 256 + expert]);
+        const uint mag = word & 0x7fffffffu;
+        keys[i] = mag > 0x7f800000u ? 1u
+                : mag == 0 ? 0x80000000u
+                : (word >> 31) ? ~word : word ^ 0x80000000u;
+    }
+    _Pragma("clang loop unroll_count(2)") for (uint rank = 0; rank < 8; ++rank) {
+        uint best = keys[0];
+        uint id = lane;
+        float weight = weights[0];
+        _Pragma("clang loop unroll(full)") for (uint i = 1; i < 8; ++i) {
+            if (keys[i] > best) {
+                best = keys[i];
+                id = lane + 32 * i;
+                weight = weights[i];
+            }
+        }
+        const uint high = simd_max(best);
+        const uint winner = simd_min(best == high ? id : 256u);
+        if (id == winner) {
+            ids[base * 8 + rank] = winner;
+            scores[base * 8 + rank] = weight;
+        }
+        _Pragma("clang loop unroll(full)") for (uint i = 0; i < 8; ++i)
+            if (lane + 32 * i == winner) keys[i] = 0;
+    }
+"#;
+
+const MAGI2_RMS_SRC: &str = r#"
+    const uint row = threadgroup_position_in_grid.y;
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = tid & 31;
+    const uint width = x_shape[1];
+    const size_t base = size_t(row) * width + tid * 4;
+    // The pinned MLX looped RMS kernel reads four consecutive values per
+    // thread, then advances 1024 threads before reading the next four.
+    threadgroup float partials[32];
+    float sum = 0;
+    _Pragma("clang loop unroll(full)") for (uint b = 0; b < MAGI_BLOCKS; ++b) {
+        if (tid * 4 + b * 4096 < width) {
+            const float4 values = float4(*(const device bfloat4*)(x + base + b * 4096));
+            for (ushort j = 0; j < 4; ++j) sum += values[j] * values[j];
+        }
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) partials[tid >> 5] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float norm = metal::precise::rsqrt(simd_sum(partials[lane]) / float(width) + 1e-6f);
+    _Pragma("clang loop unroll(full)") for (uint b = 0; b < MAGI_BLOCKS; ++b) {
+        if (tid * 4 + b * 4096 >= width) continue;
+        const size_t offset = base + b * 4096;
+        const float4 values = float4(*(const device bfloat4*)(x + offset)) * norm;
+#if MAGI_WEIGHTED
+        const float4 scale = *(const device float4*)(weight + tid * 4 + b * 4096);
+        *(device bfloat4*)(out + offset) = bfloat4(values * scale);
+#else
+        *(device float4*)(out + offset) = values;
+#endif
+    }
+"#;
+
+fn rms_kernel(name: &str, inputs: &[&str], weighted: bool) -> MetalKernel {
+    MetalKernel::new(
+        name,
+        inputs,
+        &["out"],
+        MAGI2_RMS_SRC,
+        MetalKernelOptions {
+            header: if weighted {
+                "#define MAGI_WEIGHTED 1\n#define MAGI_BLOCKS 2\n"
+            } else {
+                "#define MAGI_WEIGHTED 0\n#define MAGI_BLOCKS 6\n"
+            }
+            .into(),
+            ensure_row_contiguous: true,
+            atomic_outputs: false,
+        },
+    )
+    .expect("MAGI-2 RMS kernel")
+}
+
+thread_local! {
+    static BRANCH_RMS: MetalKernel = rms_kernel("magi2_branch_rms", &["x", "weight"], true);
+    static STREAM_RMS: MetalKernel = rms_kernel("magi2_stream_rms", &["x"], false);
+}
+
+pub(super) fn magi_rms(x: &Array, weight: Option<&Array>) -> Result<Array> {
+    let [rows, width] = *x.shape() else {
+        anyhow::bail!("expected a matrix for MAGI-2 RMS normalisation");
+    };
+    ensure!(rows > 0 && x.dtype() == Dtype::Bfloat16);
+    let apply = |kernel: &MetalKernel, inputs: &[&Array], dtype| unsafe {
+        kernel.apply(
+            inputs,
+            &[MetalKernelOutput {
+                shape: vec![rows, width],
+                dtype,
+            }],
+            (1024, rows, 1),
+            (1024, 1, 1),
+            MetalKernelApplyOptions::default(),
+        )
+    };
+    let mut result = if let Some(w) = weight {
+        ensure!(width == 6144 && w.shape() == [width] && w.dtype() == Dtype::Float32);
+        BRANCH_RMS.with(|k| apply(k, &[x, w], Dtype::Bfloat16))?
+    } else {
+        ensure!(width == 24576);
+        STREAM_RMS.with(|k| apply(k, &[x], Dtype::Float32))?
+    };
+    Ok(result.remove(0))
+}
+
 const FUSED_MOE_RESTORE_MIX_SRC: &str = r#"
     uint col4 = thread_position_in_grid.x;
     uint t = thread_position_in_grid.y;
     uint D = uint(chunks_shape[1]);
     uint K = uint(restore_shape[1]);
     uint col = col4 * 4;
-    const device uint* r = restore + size_t(t) * size_t(K);
-    const device float* p = probs + size_t(t) * size_t(K);
+    const size_t first = size_t(t) * K;
     float4 acc = float4(0.0f);
     for (uint k = 0; k < K; ++k) {
-        uint row = r[k];
+        uint row = restore[first + k];
         bfloat4 v = *(const device bfloat4*)(chunks + size_t(row) * size_t(D) + col);
-        acc += float4(v) * p[k];
+        // The MLX reference rounds the FP32 product before adding it.
+        if constexpr (ROUND_PRODUCT) {
+            volatile float4 term = float4(v) * probs[first + k];
+            acc += term;
+        } else {
+            acc += float4(v) * probs[first + k];
+        }
     }
     *(device bfloat4*)(out + size_t(t) * size_t(D) + col) = bfloat4(acc);
 "#;
@@ -126,11 +329,15 @@ const FUSED_QKV_NORM_ROPE_SRC: &str = r#"
     uint stride = uint(values_shape[1]);
     bfloat4 raw = *(const device bfloat4*)(values + size_t(t) * size_t(stride) + size_t(COL_OFFSET) + size_t(h) * 128 + lane * 4);
     float4 v = float4(raw);
-    float ss = simd_sum(dot(v, v));
-    float inv = metal::rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
+    // Preserve the FP32 roundings between MLX RMS normalisation, scaling and RoPE.
+    float sum = 0;
+    for (int i = 0; i < 4; i++) sum += v[i] * v[i];
+    float ss = simd_sum(sum);
+    float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
     uint g = (int(t) < S0) ? 0u : ((int(t) < S1) ? 1u : 2u);
     float4 w = *(const device float4*)(weight + size_t(g) * 128 + lane * 4);
-    v = v * (inv * w);
+    volatile float4 n = v * inv;
+    v = n * w;
 
     uint partner = (lane < 12) ? (lane + 12) : ((lane < 24) ? (lane - 12) : lane);
     float4 pv = float4(
@@ -143,12 +350,16 @@ const FUSED_QKV_NORM_ROPE_SRC: &str = r#"
     if (lane < 12) {
         float4 s = *(const device float4*)(sine + size_t(t) * 48 + lane * 4);
         float4 c = *(const device float4*)(cosine + size_t(t) * 48 + lane * 4);
-        res = v * c - pv * s;
+        volatile float4 a = v * c;
+        volatile float4 b = pv * s;
+        res = a - b;
     } else if (lane < 24) {
         uint rlane = lane - 12;
         float4 s = *(const device float4*)(sine + size_t(t) * 48 + rlane * 4);
         float4 c = *(const device float4*)(cosine + size_t(t) * 48 + rlane * 4);
-        res = v * c + pv * s;
+        volatile float4 a = v * c;
+        volatile float4 b = pv * s;
+        res = a + b;
     }
     *(device bfloat4*)(out + (size_t(h) * size_t(T) + size_t(t)) * 128 + lane * 4) = bfloat4(res);
 "#;
@@ -176,8 +387,15 @@ const FUSED_SINKHORN_SRC: &str = r#"
     device bfloat* post_out = post + size_t(t) * 4;
     device bfloat* mat_out = mat + size_t(t) * 16;
     for (int i = 0; i < 4; ++i) {
-        pre_out[i] = bfloat(1.0f / (1.0f + metal::exp(-row[i])));
-        post_out[i] = bfloat(2.0f / (1.0f + metal::exp(-row[4 + i])));
+        if constexpr (REFERENCE) {
+            const float p = 1.0f / (1.0f + metal::exp(metal::abs(row[i])));
+            const float q = 1.0f / (1.0f + metal::exp(metal::abs(row[4 + i])));
+            pre_out[i] = bfloat(row[i] < 0 ? p : 1.0f - p);
+            post_out[i] = bfloat(2.0f * (row[4 + i] < 0 ? q : 1.0f - q));
+        } else {
+            pre_out[i] = bfloat(1.0f / (1.0f + metal::exp(-row[i])));
+            post_out[i] = bfloat(2.0f / (1.0f + metal::exp(-row[4 + i])));
+        }
     }
     float m[4][4];
     for (int r = 0; r < 4; ++r) {
@@ -185,20 +403,35 @@ const FUSED_SINKHORN_SRC: &str = r#"
         for (int c = 1; c < 4; ++c) mx = max(mx, row[8 + r * 4 + c]);
         float s = 0.0f;
         for (int c = 0; c < 4; ++c) {
-            m[r][c] = metal::exp(row[8 + r * 4 + c] - mx);
+            const float x = row[8 + r * 4 + c] - mx;
+            m[r][c] = REFERENCE ? metal::fast::exp(x) : metal::exp(x);
             s += m[r][c];
         }
         float inv = 1.0f / s;
-        for (int c = 0; c < 4; ++c) m[r][c] = m[r][c] * inv + 1e-12f;
+        for (int c = 0; c < 4; ++c) {
+            if constexpr (REFERENCE) {
+                volatile float p = m[r][c] * inv;
+                m[r][c] = p + 1e-12f;
+            } else {
+                m[r][c] = m[r][c] * inv + 1e-12f;
+            }
+        }
     }
+    // Multiplying by a rounded reciprocal changes the final BF16 matrix.
     for (int it = 0; it < 20; ++it) {
         for (int c = 0; c < 4; ++c) {
-            float inv = 1.0f / (m[0][c] + m[1][c] + m[2][c] + m[3][c] + 1e-12f);
-            for (int r = 0; r < 4; ++r) m[r][c] *= inv;
+            float sum = m[0][c] + m[1][c] + m[2][c] + m[3][c] + 1e-12f;
+            for (int r = 0; r < 4; ++r) {
+                if constexpr (REFERENCE) m[r][c] /= sum;
+                else m[r][c] *= 1.0f / sum;
+            }
         }
         for (int r = 0; r < 4; ++r) {
-            float inv = 1.0f / (m[r][0] + m[r][1] + m[r][2] + m[r][3] + 1e-12f);
-            for (int c = 0; c < 4; ++c) m[r][c] *= inv;
+            float sum = m[r][0] + m[r][1] + m[r][2] + m[r][3] + 1e-12f;
+            for (int c = 0; c < 4; ++c) {
+                if constexpr (REFERENCE) m[r][c] /= sum;
+                else m[r][c] *= 1.0f / sum;
+            }
         }
     }
     for (int r = 0; r < 4; ++r) {
@@ -218,11 +451,11 @@ const FUSED_MERGE_STREAMS_SRC: &str = r#"
     bfloat4 x1 = *(const device bfloat4*)(x + base + D);
     bfloat4 x2 = *(const device bfloat4*)(x + base + 2 * size_t(D));
     bfloat4 x3 = *(const device bfloat4*)(x + base + 3 * size_t(D));
-    const device bfloat* p = pre + size_t(t) * 4;
-    float4 acc = float4(x0) * float(p[0])
-               + float4(x1) * float(p[1])
-               + float4(x2) * float(p[2])
-               + float4(x3) * float(p[3]);
+    const size_t first = size_t(t) * 4;
+    float4 acc = float4(x0) * float(pre[first + 0])
+               + float4(x1) * float(pre[first + 1])
+               + float4(x2) * float(pre[first + 2])
+               + float4(x3) * float(pre[first + 3]);
     *(device bfloat4*)(out + size_t(t) * size_t(D) + col) = bfloat4(acc);
 "#;
 
@@ -238,13 +471,12 @@ const FUSED_UPDATE_STREAMS_SRC: &str = r#"
     float4 x3 = float4(*(const device bfloat4*)(x + base + 3 * size_t(D)));
     float4 br = float4(*(const device bfloat4*)(branch + size_t(t) * size_t(D) + col));
     const device bfloat* m = mat + size_t(t) * 16;
-    const device bfloat* po = post + size_t(t) * 4;
     for (int o = 0; o < 4; ++o) {
         float4 acc = x0 * float(m[o * 4 + 0])
                    + x1 * float(m[o * 4 + 1])
                    + x2 * float(m[o * 4 + 2])
                    + x3 * float(m[o * 4 + 3])
-                   + br * float(po[o]);
+                   + br * float(post[size_t(t) * 4 + o]);
         *(device bfloat4*)(out + base + size_t(o) * size_t(D)) = bfloat4(acc);
     }
 "#;
@@ -576,19 +808,105 @@ const MPP_W4A8_BLK_DENSE_SRC: &str = r#"
             int r = sg_row + m * 16 + at.y + i * 8;
             if (r < M) {
                 _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
-                    _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                        int c = sg_col + n * 16 + at.x + j;
-                        if (c < N) {
-                            out[size_t(r) * size_t(N) + c] = bfloat(acc_f[m][n][i * 4 + j] * w_scale[c]);
-                        }
-                    }
+                    int c = sg_col + n * 16 + at.x;
+                    float4 ws4 = *(const device float4*)(w_scale + c);
+                    *(device bfloat4*)(out + size_t(r) * size_t(N) + c) = bfloat4(
+                        bfloat(acc_f[m][n][i * 4 + 0] * ws4.x),
+                        bfloat(acc_f[m][n][i * 4 + 1] * ws4.y),
+                        bfloat(acc_f[m][n][i * 4 + 2] * ws4.z),
+                        bfloat(acc_f[m][n][i * 4 + 3] * ws4.w)
+                    );
                 }
             }
         }
     }
 "#;
 
-// Grouped MoE per-256-block W4A8 Gate+Up + Fused Clamped SwiGLU (64T split, Verus-proved tile plan).
+pub(crate) const CONVROT_TILE_ROWS: usize = 32;
+pub(crate) const W4A8_TILE_ROWS: usize = 64;
+
+// The checkpoint has one scale per row. Round it before expanding each signed nibble
+// so the operands match the reference BF16 affine representation exactly.
+const MPP_CONVROT_EXPERT_SRC: &str = r#"
+    constexpr int K = GATE ? 512 : 2048;
+    constexpr int N = GATE ? 4096 : 512;
+    const short2 at = frag_coord(ushort(thread_position_in_threadgroup.x & 31));
+    constexpr int OUT = GATE ? N/2 : N;
+    constexpr int STRIDE = GATE ? OUT : 16;
+    constexpr int WIDTH = GATE ? 16 : 32;
+    const int col = int(threadgroup_position_in_grid.x) * WIDTH * 2
+                  + int(thread_position_in_threadgroup.x >> 5) * WIDTH;
+    // MLX places inputs smaller than eight elements in constant memory.
+    const uint index = threadgroup_position_in_grid.y * 3;
+    const uint begin = tiles[index + 1], end = tiles[index + 2];
+    const size_t row0 = size_t(tiles[index]) * N + col + at.y;
+    const device ushort* packed = (const device ushort*)w + row0 * (K / 4) + (at.x >> 2);
+    const device bfloat* src[ROWS / 8];
+    float scales[4];
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; ++i) {
+        scales[i] = float(bfloat(w_scale[row0 + (i >> 1)*STRIDE + (i & 1)*8]));
+    }
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < ROWS / 8; ++i) {
+        const uint r = min(begin + at.y + 8*i, end - 1);
+        src[i] = a + size_t(GATE ? tokens[r] : r) * K + at.x;
+    }
+    vec<float, 8> acc[ROWS / 16][2];
+    _Pragma("clang loop unroll(full)") for (short i = 0; i < ROWS / 16; ++i) {
+        acc[i][0] = vec<float, 8>(0);
+        acc[i][1] = vec<float, 8>(0);
+    }
+    _Pragma("clang loop unroll_count(2)")
+    for (int k = 0; k < K; k += 16) {
+        vec<bfloat, 8> right[2];
+        _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
+            const device ushort* p = packed + n * STRIDE * (K / 4) + k / 4;
+            _Pragma("clang loop unroll(full)") for (short r = 0; r < 2; ++r) {
+                const ushort raw = p[r * 8 * (K / 4)];
+                const float4 q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
+                const bfloat4 scaled = bfloat4(q * scales[2*n + r]);
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
+                    right[n][4*r + j] = scaled[j];
+            }
+        }
+        _Pragma("clang loop unroll(full)") for (short m = 0; m < ROWS / 16; ++m) {
+            vec<bfloat, 8> left;
+            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+                const bfloat4 v = *(const device bfloat4*)(src[2*m + i] + k);
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
+                    left[i*4 + j] = v[j];
+            }
+            mul_frag<true, bfloat, bfloat, float>(acc[m][0], acc[m][1], left, right[0], right[1]);
+        }
+    }
+    _Pragma("clang loop unroll(full)") for (short m = 0; m < ROWS / 16; ++m) {
+        _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
+            const uint row = begin + 16*m + at.y + 8*i;
+            if (row >= end) continue;
+            if constexpr (GATE) {
+                bfloat4 v;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+                    const float g = min(float(bfloat(acc[m][0][4*i + j])), 7.0f);
+                    const float u = clamp(float(bfloat(acc[m][1][4*i + j])), -7.0f, 7.0f);
+                    // The reference rounds the sigmoid input before exp converts it to base two.
+                    volatile float x = g * 1.702f;
+                    const float t = 1.0f / (1.0f + metal::exp(metal::abs(x)));
+                    v[j] = bfloat(g * (g < 0 ? t : 1.0f - t) * (u + 1.0f));
+                }
+                *(device bfloat4*)(out + size_t(row)*OUT + col + at.x) = v;
+                continue;
+            }
+            _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
+                bfloat4 v;
+                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
+                    v[j] = bfloat(acc[m][n][4*i + j]);
+                *(device bfloat4*)(out + size_t(row)*N + col + n*16 + at.x) = v;
+            }
+        }
+    }
+"#;
+
+// Grouped MoE per-256-block W4A8 Gate+Up + Fused Token Gather + Clamped SwiGLU
+// (64T split, Verus-proved tile plan). Reads x_i8/x_scale directly via `tokens` (zero take_axis).
 const MPP_W4A8_BLK_MOE_GU_SRC: &str = r#"
     const int K = a_shape[1];
     const int NB = K >> 8;
@@ -612,12 +930,12 @@ const MPP_W4A8_BLK_MOE_GU_SRC: &str = r#"
     const device float* ws = w_scale + size_t(expert) * size_t(N);
 
     const device int8_t* a_ptr[4][2];
-    int r_safe[4][2];
+    int tok_idx[4][2];
     _Pragma("clang loop unroll(full)") for (short m = 0; m < 4; ++m) {
-        r_safe[m][0] = min(sg_row + m * 16 + at.y, row_end - 1);
-        r_safe[m][1] = min(sg_row + m * 16 + at.y + 8, row_end - 1);
-        a_ptr[m][0] = a + size_t(r_safe[m][0]) * size_t(K) + at.x;
-        a_ptr[m][1] = a + size_t(r_safe[m][1]) * size_t(K) + at.x;
+        tok_idx[m][0] = int(tokens[min(sg_row + m * 16 + at.y, row_end - 1)]);
+        tok_idx[m][1] = int(tokens[min(sg_row + m * 16 + at.y + 8, row_end - 1)]);
+        a_ptr[m][0] = a + size_t(tok_idx[m][0]) * size_t(K) + at.x;
+        a_ptr[m][1] = a + size_t(tok_idx[m][1]) * size_t(K) + at.x;
     }
     const device uint16_t* wg0 = w16 + size_t(sg_out_col + at.y) * size_t(K4) + (at.x >> 2);
     const device uint16_t* wg1 = w16 + size_t(sg_out_col + at.y + 8) * size_t(K4) + (at.x >> 2);
@@ -655,8 +973,8 @@ const MPP_W4A8_BLK_MOE_GU_SRC: &str = r#"
             }
         }
         _Pragma("clang loop unroll(full)") for (short m = 0; m < 4; ++m) {
-            float s0 = a_scale[size_t(r_safe[m][0]) * size_t(NB) + blk];
-            float s1 = a_scale[size_t(r_safe[m][1]) * size_t(NB) + blk];
+            float s0 = a_scale[size_t(tok_idx[m][0]) * size_t(NB) + blk];
+            float s1 = a_scale[size_t(tok_idx[m][1]) * size_t(NB) + blk];
             _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
                 acc_f[m][0][j]     += float(acc[m][0][j]) * s0;
                 acc_f[m][0][4 + j] += float(acc[m][0][4 + j]) * s1;
@@ -666,19 +984,19 @@ const MPP_W4A8_BLK_MOE_GU_SRC: &str = r#"
         }
     }
 
+    const int c = sg_out_col + at.x;
+    float4 wsg = *(const device float4*)(ws + c);
+    float4 wsu = *(const device float4*)(ws + H + c);
     _Pragma("clang loop unroll(full)") for (short m = 0; m < 4; ++m) {
         _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
             int r = sg_row + m * 16 + at.y + i * 8;
             if (r < row_end) {
-                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                    int c = sg_out_col + at.x + j;
-                    float gv = acc_f[m][0][i * 4 + j] * ws[c];
-                    float uv = acc_f[m][1][i * 4 + j] * ws[H + c];
-                    float g = min(gv, 7.0f);
-                    float l = clamp(uv, -7.0f, 7.0f);
-                    float act = g * (1.0f / (1.0f + metal::exp(-1.702f * g))) * (l + 1.0f);
-                    out[size_t(r) * size_t(H) + c] = bfloat(act);
-                }
+                float4 gv = float4(acc_f[m][0][i * 4 + 0], acc_f[m][0][i * 4 + 1], acc_f[m][0][i * 4 + 2], acc_f[m][0][i * 4 + 3]) * wsg;
+                float4 uv = float4(acc_f[m][1][i * 4 + 0], acc_f[m][1][i * 4 + 1], acc_f[m][1][i * 4 + 2], acc_f[m][1][i * 4 + 3]) * wsu;
+                float4 g = min(gv, float4(7.0f));
+                float4 l = clamp(uv, float4(-7.0f), float4(7.0f));
+                float4 act = g * (1.0f / (1.0f + metal::exp(-1.702f * g))) * (l + 1.0f);
+                *(device bfloat4*)(out + size_t(r) * size_t(H) + c) = bfloat4(bfloat(act.x), bfloat(act.y), bfloat(act.z), bfloat(act.w));
             }
         }
     }
@@ -763,16 +1081,24 @@ const MPP_W4A8_BLK_MOE_DN_SRC: &str = r#"
         }
     }
 
+    float4 ws0 = *(const device float4*)(ws + sg_col + at.x);
+    float4 ws1 = *(const device float4*)(ws + sg_col + 16 + at.x);
     _Pragma("clang loop unroll(full)") for (short m = 0; m < 4; ++m) {
         _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
             int r = sg_row + m * 16 + at.y + i * 8;
             if (r < row_end) {
-                _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
-                    _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                        int c = sg_col + n * 16 + at.x + j;
-                        out[size_t(r) * size_t(N) + c] = bfloat(acc_f[m][n][i * 4 + j] * ws[c]);
-                    }
-                }
+                *(device bfloat4*)(out + size_t(r) * size_t(N) + sg_col + at.x) = bfloat4(
+                    bfloat(acc_f[m][0][i * 4 + 0] * ws0.x),
+                    bfloat(acc_f[m][0][i * 4 + 1] * ws0.y),
+                    bfloat(acc_f[m][0][i * 4 + 2] * ws0.z),
+                    bfloat(acc_f[m][0][i * 4 + 3] * ws0.w)
+                );
+                *(device bfloat4*)(out + size_t(r) * size_t(N) + sg_col + 16 + at.x) = bfloat4(
+                    bfloat(acc_f[m][1][i * 4 + 0] * ws1.x),
+                    bfloat(acc_f[m][1][i * 4 + 1] * ws1.y),
+                    bfloat(acc_f[m][1][i * 4 + 2] * ws1.z),
+                    bfloat(acc_f[m][1][i * 4 + 3] * ws1.w)
+                );
             }
         }
     }
@@ -825,24 +1151,34 @@ const MPP_ATTN_I8QK_GQA8_GATED_SRC: &str = r#"
     float ref_m[2] = {sink_log2, sink_log2};
     float tot[2] = {1.0f, 1.0f};
 
-    const int full_end = T & ~31;
-    for (int base = 0; base < full_end; base += 32) {
+    const int full_end = T & ~63;
+    for (int base = 0; base < full_end; base += 64) {
         threadgroup_barrier(mem_flags::mem_none);
         const device int8_t* kb = k_head + size_t(base) * 128;
         const device half* vb = v_head + size_t(base) * 128;
         const device float* ksb = ks_head + base;
 
         vec<int, 8> p0 = vec<int, 8>(0), p1 = vec<int, 8>(0);
+        vec<int, 8> p2 = vec<int, 8>(0), p3 = vec<int, 8>(0);
         _Pragma("clang loop unroll(full)") for (short p = 0; p < 8; ++p) {
-            vec<int8_t, 8> b0 = load_frag_128<false, int8_t>(kb + p * 16, 32, at);
-            vec<int8_t, 8> b1 = load_frag_128<false, int8_t>(kb + 16 * 128 + p * 16, 16, at);
+            vec<int8_t, 8> b0 = load_frag_128<false, int8_t>(kb + p * 16, 64, at);
+            vec<int8_t, 8> b1 = load_frag_128<false, int8_t>(kb + 16 * 128 + p * 16, 48, at);
             mul_frag<true, int8_t, int8_t, int>(p0, p1, saved[p], b0, b1);
+            vec<int8_t, 8> b2 = load_frag_128<false, int8_t>(kb + 32 * 128 + p * 16, 32, at);
+            vec<int8_t, 8> b3 = load_frag_128<false, int8_t>(kb + 48 * 128 + p * 16, 16, at);
+            mul_frag<true, int8_t, int8_t, int>(p2, p3, saved[p], b2, b3);
         }
 
-        float4 ksc0 = *(const device float4*)(ksb + at.x);
-        float4 ksc1 = *(const device float4*)(ksb + 16 + at.x);
+        // The key-scale stride is the token count, including variable-length text.
+        float4 ksc0, ksc1, ksc2, ksc3;
+        _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
+            ksc0[j] = ksb[at.x + j];
+            ksc1[j] = ksb[16 + at.x + j];
+            ksc2[j] = ksb[32 + at.x + j];
+            ksc3[j] = ksb[48 + at.x + j];
+        }
 
-        vec<float, 8> s0, s1;
+        vec<float, 8> s0, s1, s2, s3;
         float mx[2];
         _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
             mx[i] = ref_m[i];
@@ -850,15 +1186,19 @@ const MPP_ATTN_I8QK_GQA8_GATED_SRC: &str = r#"
             _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
                 float x0 = float(p0[i * 4 + j]) * qs_i * ksc0[j];
                 float x1 = float(p1[i * 4 + j]) * qs_i * ksc1[j];
+                float x2 = float(p2[i * 4 + j]) * qs_i * ksc2[j];
+                float x3 = float(p3[i * 4 + j]) * qs_i * ksc3[j];
                 s0[i * 4 + j] = x0;
                 s1[i * 4 + j] = x1;
-                mx[i] = max(mx[i], max(x0, x1));
+                s2[i * 4 + j] = x2;
+                s3[i * 4 + j] = x3;
+                mx[i] = max(mx[i], max(max(x0, x1), max(x2, x3)));
             }
             mx[i] = max(mx[i], simd_shuffle_xor(mx[i], 1));
             mx[i] = max(mx[i], simd_shuffle_xor(mx[i], 8));
         }
 
-        vec<half, 8> h0, h1;
+        vec<half, 8> h0, h1, h2, h3;
         _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
             float shift = mx[i];
             float corr = exp2(ref_m[i] - shift);
@@ -866,9 +1206,13 @@ const MPP_ATTN_I8QK_GQA8_GATED_SRC: &str = r#"
             _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
                 float e0 = exp2(s0[i * 4 + j] - shift);
                 float e1 = exp2(s1[i * 4 + j] - shift);
+                float e2 = exp2(s2[i * 4 + j] - shift);
+                float e3 = exp2(s3[i * 4 + j] - shift);
                 h0[i * 4 + j] = half(e0);
                 h1[i * 4 + j] = half(e1);
-                sum += e0 + e1;
+                h2[i * 4 + j] = half(e2);
+                h3[i * 4 + j] = half(e3);
+                sum += (e0 + e1) + (e2 + e3);
             }
             sum += simd_shuffle_xor(sum, 1);
             sum += simd_shuffle_xor(sum, 8);
@@ -880,20 +1224,26 @@ const MPP_ATTN_I8QK_GQA8_GATED_SRC: &str = r#"
         }
 
         _Pragma("clang loop unroll(full)") for (short p = 0; p < 8; p += 2) {
-            vec<half, 8> v00 = load_frag_128<false, half>(vb + p * 16, 32, at);
-            vec<half, 8> v01 = load_frag_128<false, half>(vb + (p + 1) * 16, 32, at);
+            vec<half, 8> v00 = load_frag_128<false, half>(vb + p * 16, 64, at);
+            vec<half, 8> v01 = load_frag_128<false, half>(vb + (p + 1) * 16, 64, at);
             mul_frag<false, half, half, float>(acc_o[p], acc_o[p + 1], h0, v00, v01);
-            vec<half, 8> v10 = load_frag_128<false, half>(vb + 16 * 128 + p * 16, 16, at);
-            vec<half, 8> v11 = load_frag_128<false, half>(vb + 16 * 128 + (p + 1) * 16, 16, at);
+            vec<half, 8> v10 = load_frag_128<false, half>(vb + 16 * 128 + p * 16, 48, at);
+            vec<half, 8> v11 = load_frag_128<false, half>(vb + 16 * 128 + (p + 1) * 16, 48, at);
             mul_frag<false, half, half, float>(acc_o[p], acc_o[p + 1], h1, v10, v11);
+            vec<half, 8> v20 = load_frag_128<false, half>(vb + 32 * 128 + p * 16, 32, at);
+            vec<half, 8> v21 = load_frag_128<false, half>(vb + 32 * 128 + (p + 1) * 16, 32, at);
+            mul_frag<false, half, half, float>(acc_o[p], acc_o[p + 1], h2, v20, v21);
+            vec<half, 8> v30 = load_frag_128<false, half>(vb + 48 * 128 + p * 16, 16, at);
+            vec<half, 8> v31 = load_frag_128<false, half>(vb + 48 * 128 + (p + 1) * 16, 16, at);
+            mul_frag<false, half, half, float>(acc_o[p], acc_o[p + 1], h3, v30, v31);
         }
     }
 
-    if (full_end < T) {
-        int len = T - full_end;
-        const device int8_t* kb = k_head + size_t(full_end) * 128;
-        const device half* vb = v_head + size_t(full_end) * 128;
-        const device float* ksb = ks_head + full_end;
+    for (int rem_base = full_end; rem_base < T; rem_base += 32) {
+        int len = min(32, T - rem_base);
+        const device int8_t* kb = k_head + size_t(rem_base) * 128;
+        const device half* vb = v_head + size_t(rem_base) * 128;
+        const device float* ksb = ks_head + rem_base;
 
         vec<int, 8> p0 = vec<int, 8>(0), p1 = vec<int, 8>(0);
         _Pragma("clang loop unroll(full)") for (short p = 0; p < 8; ++p) {
@@ -994,6 +1344,18 @@ thread_local! {
             atomic_outputs: false,
         },
     ).expect("fused_swiglu_convrot256 kernel");
+
+    static K_ROUTE_TOP_EIGHT: MetalKernel = MetalKernel::new(
+        "route_top_eight",
+        &["logits", "bias"],
+        &["ids", "scores"],
+        ROUTE_TOP_EIGHT,
+        MetalKernelOptions {
+            header: String::new(),
+            ensure_row_contiguous: true,
+            atomic_outputs: false,
+        },
+    ).expect("top eight router kernel");
 
     static K_MOE_RESTORE_MIX: MetalKernel = MetalKernel::new(
         "fused_moe_restore_mix",
@@ -1139,9 +1501,21 @@ thread_local! {
         },
     ).expect("mpp_w4a8_blk_dense kernel");
 
+    static K_MPP_CONVROT_EXPERT: MetalKernel = MetalKernel::new(
+        "magi2_convrot_expert",
+        &["a", "w", "w_scale", "tiles", "tokens"],
+        &["out"],
+        MPP_CONVROT_EXPERT_SRC,
+        MetalKernelOptions {
+            header: MPP_HEADER.to_string(),
+            ensure_row_contiguous: true,
+            atomic_outputs: false,
+        },
+    ).expect("magi2_convrot_expert kernel");
+
     static K_MPP_W4A8_BLK_MOE_GU: MetalKernel = MetalKernel::new(
         "mpp_w4a8_blk_moe_gu",
-        &["a", "a_scale", "w", "w_scale", "tiles"],
+        &["a", "a_scale", "w", "w_scale", "tiles", "tokens"],
         &["out"],
         MPP_W4A8_BLK_MOE_GU_SRC,
         MetalKernelOptions {
@@ -1237,7 +1611,41 @@ pub fn fused_swiglu_convrot(pair: &Array) -> Result<Array> {
     Ok(out[0].reshape(&orig)?)
 }
 
-pub fn fused_moe_restore_mix(chunks: &Array, restore: &Array, probs: &Array) -> Result<Array> {
+pub(super) fn route_top_eight(logits: &Array, bias: &Array) -> Result<(Array, Array)> {
+    let &[heads, rows, 256] = logits.shape() else {
+        anyhow::bail!("expected 256 experts per router head");
+    };
+    ensure!(rows > 0 && heads > 0 && logits.dtype() == Dtype::Float32);
+    ensure!(bias.shape() == [heads, 1, 256] && bias.dtype() == Dtype::Float32);
+    let shape = vec![heads, rows, 8];
+    let out = K_ROUTE_TOP_EIGHT.with(|kernel| unsafe {
+        kernel.apply(
+            &[logits, bias],
+            &[
+                MetalKernelOutput {
+                    shape: shape.clone(),
+                    dtype: Dtype::Uint32,
+                },
+                MetalKernelOutput {
+                    shape,
+                    dtype: Dtype::Float32,
+                },
+            ],
+            (32, rows, heads),
+            (32, 4.min(rows), 1),
+            Default::default(),
+        )
+    })?;
+    let mut values = out.into_iter();
+    Ok((values.next().unwrap(), values.next().unwrap()))
+}
+
+pub fn fused_moe_restore_mix(
+    chunks: &Array,
+    restore: &Array,
+    probs: &Array,
+    round_product: bool,
+) -> Result<Array> {
     let t = restore.shape()[0];
     let d = chunks.shape()[1];
     ensure!(d % 4 == 0, "moe dim must be multiple of 4");
@@ -1252,7 +1660,10 @@ pub fn fused_moe_restore_mix(chunks: &Array, restore: &Array, probs: &Array) -> 
             }],
             (cols4, t, 1),
             (tg_x, 1, 1),
-            MetalKernelApplyOptions::default(),
+            MetalKernelApplyOptions {
+                template_args: vec![("ROUND_PRODUCT".into(), TemplateArg::Bool(round_product))],
+                ..Default::default()
+            },
         )
     })?;
     Ok(out.into_iter().next().unwrap())
@@ -1317,8 +1728,11 @@ pub fn fused_attn_gate_transpose(mixed: &Array, gate: &Array) -> Result<Array> {
     Ok(out.into_iter().next().unwrap())
 }
 
-pub fn fused_sinkhorn(h: &Array) -> Result<(Array, Array, Array)> {
-    let t = h.shape()[0];
+pub fn fused_sinkhorn(h: &Array, reference: bool) -> Result<(Array, Array, Array)> {
+    let &[t, 24] = h.shape() else {
+        anyhow::bail!("expected 24 stream coefficients per token");
+    };
+    ensure!(t > 0 && h.dtype() == Dtype::Float32);
     let outs = K_SINKHORN.with(|kernel| unsafe {
         kernel.apply(
             &[h],
@@ -1338,7 +1752,10 @@ pub fn fused_sinkhorn(h: &Array) -> Result<(Array, Array, Array)> {
             ],
             (t, 1, 1),
             (256.min(t), 1, 1),
-            MetalKernelApplyOptions::default(),
+            MetalKernelApplyOptions {
+                template_args: vec![("REFERENCE".into(), TemplateArg::Bool(reference))],
+                ..Default::default()
+            },
         )
     })?;
     let mut it = outs.into_iter();
@@ -1520,28 +1937,81 @@ pub fn mpp_w4a8_blk_dense(
     Ok(out.into_iter().next().unwrap())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn mpp_w4a8_blk_moe_gate_up_swiglu(
     a_i8: &Array,
     a_scale: &Array,
     w_u32: &Array,
     w_scale: &Array,
     tiles: &Array,
+    tokens: &Array,
+    out_rows: i32,
 ) -> Result<Array> {
-    let m = a_i8.shape()[0];
     let n = w_u32.shape()[1];
     let h = n / 2;
     let n_tiles = tiles.shape()[0];
-    ensure!(h % 32 == 0 && a_i8.shape()[1] % 256 == 0);
+    ensure!(
+        h % 32 == 0 && a_i8.shape()[1] % 256 == 0 && out_rows >= tokens.shape()[0],
+        "invalid mpp_w4a8_blk_moe_gate_up_swiglu dimensions"
+    );
     let out = K_MPP_W4A8_BLK_MOE_GU.with(|kernel| unsafe {
         kernel.apply(
-            &[a_i8, a_scale, w_u32, w_scale, tiles],
+            &[a_i8, a_scale, w_u32, w_scale, tiles, tokens],
             &[MetalKernelOutput {
-                shape: vec![m, h],
+                shape: vec![out_rows, h],
                 dtype: Dtype::Bfloat16,
             }],
             ((h / 32) * 64, n_tiles, 1),
             (64, 1, 1),
             MetalKernelApplyOptions::default(),
+        )
+    })?;
+    Ok(out.into_iter().next().unwrap())
+}
+
+pub(crate) fn convrot_expert(
+    input: &Array,
+    bank: &super::int4::RawInt4,
+    tiles: &Array,
+    tokens: &Array,
+    gate: bool,
+) -> Result<Array> {
+    let (k, n) = if gate { (512, 4096) } else { (2048, 512) };
+    let rows = tokens.size() as i32;
+    ensure!(
+        input.ndim() == 2
+            && input.shape()[1] == k
+            && input.dtype() == Dtype::Bfloat16
+            && (gate || input.shape()[0] == rows)
+            && bank.codes.ndim() == 3
+            && bank.codes.shape()[1..] == [n, k / 8]
+            && bank.scales.shape() == &bank.codes.shape()[..2]
+            && bank.codes.dtype() == Dtype::Uint32
+            && bank.scales.dtype() == Dtype::Float32
+            && tiles.ndim() == 2
+            && tiles.shape()[1] == 3
+            && tiles.dtype() == Dtype::Uint32
+            && tokens.ndim() == 1
+            && tokens.dtype() == Dtype::Uint32
+            && rows > 0,
+        "invalid MAGI-2 ConvRot expert layout"
+    );
+    let out = K_MPP_CONVROT_EXPERT.with(|kernel| unsafe {
+        kernel.apply(
+            &[input, &bank.codes, &bank.scales, tiles, tokens],
+            &[MetalKernelOutput {
+                shape: vec![rows, if gate { n / 2 } else { n }],
+                dtype: Dtype::Bfloat16,
+            }],
+            (n, tiles.shape()[0], 1),
+            (64, 1, 1),
+            MetalKernelApplyOptions {
+                template_args: vec![
+                    ("GATE".into(), TemplateArg::Bool(gate)),
+                    ("ROWS".into(), TemplateArg::Int(CONVROT_TILE_ROWS as i32)),
+                ],
+                ..Default::default()
+            },
         )
     })?;
     Ok(out.into_iter().next().unwrap())
@@ -1664,4 +2134,38 @@ pub fn mpp_attn_i8qk_gqa8_gated(
         )
     })?;
     Ok(out.into_iter().next().unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn attention_key_scales_follow_unpadded_token_strides() -> Result<()> {
+        for t in 64..=67 {
+            let q = Array::from_slice(&vec![1i8; 16 * t * 128], &[16, t as i32, 128]);
+            let k = Array::from_slice(&vec![1i8; 2 * t * 128], &[2, t as i32, 128]);
+            let v: Vec<f32> = (0..2 * t)
+                .flat_map(|i| std::iter::repeat_n((i % t) as f32, 128))
+                .collect();
+            let v = Array::from_slice(&v, &[2, t as i32, 128]).as_dtype(Dtype::Float16)?;
+            let qs = Array::from_slice(&vec![1f32; 16 * t], &[16, t as i32]);
+            let ks: Vec<f32> = (0..2 * t)
+                .map(|i| ((i % t) * 11 % 29) as f32 / 32.)
+                .collect();
+            let ks = Array::from_slice(&ks, &[2, t as i32]);
+            let sinks = Array::from_slice(&[0f32; 16], &[16]);
+            let gate = Array::from_slice(&vec![1f32; t * 16], &[t as i32, 16]);
+            let output =
+                mpp_attn_i8qk_gqa8_gated(&q, &k, &v, &qs, &ks, &sinks, &gate)?.as_type::<f32>()?;
+            let (rows, tail) = output.try_as_slice::<f32>()?.as_chunks::<{ 16 * 128 }>();
+            assert_eq!(rows.len(), t);
+            assert!(tail.is_empty());
+            for row in rows {
+                assert!(row[0] > 0. && row[0] < t as f32);
+                assert_eq!(row[..8 * 128], row[8 * 128..]);
+            }
+        }
+        Ok(())
+    }
 }

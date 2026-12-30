@@ -1,5 +1,6 @@
 use std::{
     env, fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -10,7 +11,7 @@ use clap::Args;
 use crate::{
     clip::{Plan, Request},
     engine,
-    model::{MAGI2, Model},
+    model::{Encoding, MAGI2, Model},
 };
 
 pub fn python_tool(script: impl AsRef<Path>) -> Command {
@@ -25,13 +26,15 @@ pub fn python_tool(script: impl AsRef<Path>) -> Command {
 
 #[derive(Args)]
 pub struct Weights {
+    #[arg(long, value_enum, default_value = "signed")]
+    encoding: Encoding,
     /// Directory to inspect or populate.
     #[arg(long)]
     models: PathBuf,
     /// Include the optional first-frame encoder.
     #[arg(long)]
     i2v: bool,
-    /// Download the selected models (roughly 300 GB).
+    /// Download the selected weights. The default is a dry run.
     #[arg(long)]
     download: bool,
 }
@@ -41,7 +44,10 @@ impl Weights {
         let mut cmd = python_tool(backend.join("download.py"));
         cmd.arg("--models-dir").arg(&self.models).args([
             "--format",
-            "int4",
+            match self.encoding {
+                Encoding::Signed => "int4",
+                Encoding::Codebook => "w4a8",
+            },
             "--text-encoder",
             "bf16",
         ]);
@@ -73,7 +79,7 @@ impl Weights {
 pub struct Sample {
     #[command(flatten)]
     clip: Request,
-    /// Directory containing the INT4 ConvRot index and shards.
+    /// Directory containing a signed or codebook ConvRot index and its shards.
     #[arg(long)]
     model: PathBuf,
     /// F32 prompt features, video and audio noise, and optional first frame.
@@ -122,12 +128,27 @@ pub struct Generate {
     backend: Option<PathBuf>,
 }
 
-fn output(path: &Path, suffix: &str) -> Result<tempfile::NamedTempFile> {
-    ensure!(!path.try_exists()?, "{} already exists", path.display());
-    let dir = path
+pub(crate) fn private_dir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .prefix(".magi2-")
+        .tempdir_in(parent)
+}
+
+fn output_dir(path: &Path) -> Result<&Path> {
+    match path.symlink_metadata() {
+        Ok(_) => anyhow::bail!("{} already exists", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    Ok(path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+        .unwrap_or(Path::new(".")))
+}
+
+fn output(path: &Path, suffix: &str) -> Result<tempfile::NamedTempFile> {
+    let dir = output_dir(path)?;
     tempfile::Builder::new()
         .prefix(".magi2-")
         .suffix(suffix)
@@ -200,7 +221,7 @@ impl Generate {
         let plan = self.clip.plan()?;
         let file = output(&self.out, ".mp4")?;
         let model = Model::open(&self.models.join("MAGI-2-INT4-ConvRot"), MAGI2)?;
-        let tmp = tempfile::tempdir()?;
+        let tmp = private_dir(&env::temp_dir())?;
         let input = tmp.path().join("conditions.safetensors");
         let latents = tmp.path().join("latents.safetensors");
         self.prepare(&plan, &input)?;
@@ -223,6 +244,17 @@ impl Generate {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn work_directories_are_owner_only() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let dir = private_dir(parent.path())?;
+        assert_eq!(
+            fs::metadata(dir.path())?.permissions().mode() & 0o777,
+            0o700
+        );
+        Ok(())
+    }
+
     use super::*;
     use std::io::Write;
 
@@ -237,7 +269,9 @@ mod tests {
         let cmd = args.command(Path::new("/backend"));
         assert!(cmd.get_args().any(|a| a == "--dry-run"));
         assert!(!cmd.get_args().any(|a| a == "--i2v"));
+        assert!(cmd.get_args().any(|a| a == "int4"));
         let args = Weights {
+            encoding: Encoding::Codebook,
             download: true,
             i2v: true,
             ..args
@@ -245,6 +279,7 @@ mod tests {
         let cmd = args.command(Path::new("/backend"));
         assert!(!cmd.get_args().any(|a| a == "--dry-run"));
         assert!(cmd.get_args().any(|a| a == "--i2v"));
+        assert!(cmd.get_args().any(|a| a == "w4a8"));
     }
 
     #[test]

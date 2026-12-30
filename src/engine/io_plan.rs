@@ -3,6 +3,66 @@
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PAGE_BYTES: usize = 16384;
+
+// The page offset must match in the file and the Metal buffer before splitting the read.
+#[cfg_attr(verus_keep_ghost, verus_spec(skip =>
+    ensures
+        skip < PAGE_BYTES,
+        (address as int) % (PAGE_BYTES as int) + (skip as int)
+            == (offset as int) % (PAGE_BYTES as int)
+        || (address as int) % (PAGE_BYTES as int) + (skip as int)
+            == (offset as int) % (PAGE_BYTES as int) + (PAGE_BYTES as int),
+))]
+pub(crate) const fn page_shift(offset: usize, address: usize) -> usize {
+    let src = offset % PAGE_BYTES;
+    let dst = address % PAGE_BYTES;
+    if src >= dst {
+        src - dst
+    } else {
+        PAGE_BYTES - (dst - src)
+    }
+}
+
+// Metal views start on word boundaries. When the file offset falls between
+// words, leave the view alone and let the reader use its unaligned path.
+#[cfg_attr(verus_keep_ghost, verus_spec(words =>
+    ensures
+        (words as int) * 4 < PAGE_BYTES,
+        (offset as int) % 4 != (address as int) % 4 ==> words == 0,
+        (offset as int) % 4 == (address as int) % 4 ==>
+            ((address as int) % (PAGE_BYTES as int) + 4 * (words as int)) % (PAGE_BYTES as int)
+                == (offset as int) % (PAGE_BYTES as int),
+))]
+pub(crate) fn page_word_shift(offset: usize, address: usize) -> usize {
+    if offset % 4 != address % 4 {
+        return 0;
+    }
+    page_shift(offset, address) / 4
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(parts =>
+    ensures
+        parts.0 < PAGE_BYTES,
+        parts.0 as int + parts.1 as int <= len,
+        len as int - parts.0 as int - (parts.1 as int) < PAGE_BYTES,
+        (parts.1 as int) % (PAGE_BYTES as int) == 0,
+        parts.0 < len ==> ((offset as int) % (PAGE_BYTES as int) + (parts.0 as int)) % (PAGE_BYTES as int) == 0,
+))]
+pub(crate) fn page_parts(offset: usize, len: usize) -> (usize, usize) {
+    let head = page_shift(0, offset);
+    if head >= len {
+        return (len, 0);
+    }
+    let rest = len - head;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(rest as int, PAGE_BYTES as int);
+    }
+    (head, rest - rest % PAGE_BYTES)
+}
+
 /// Permission to spawn parallel shard reader threads (inspired by ccusage's `ReadWorkers`).
 #[derive(Debug)]
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -20,6 +80,7 @@ verus! {
 }
 
 impl ReadWorkers {
+    #[cfg(test)]
     pub(crate) const fn count(&self) -> usize {
         self.0
     }
@@ -216,9 +277,118 @@ pub(crate) fn bucket_rows(n: usize, bucket: usize) -> usize {
     }
 }
 
+/// Maximum route rows per original contiguous group chunk.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_ROUTES: usize = 8192;
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    /// For sorted IDs and a single row per input, MLX 0.34.0 takes the matrix path when
+    /// `B >= 16 && B / E >= 4`, and vector otherwise (zero experts never divides).
+    spec fn mlx_matrix_path(rows: usize, experts: usize) -> bool {
+        rows >= 16 && experts > 0 && (rows as int) / (experts as int) >= 4
+    }
+
+    proof fn full_chunk_takes_matrix(experts: usize)
+        requires
+            1 <= experts <= 256,
+        ensures
+            mlx_matrix_path(MAX_ROUTES, experts),
+    {
+        let max = MAX_ROUTES as int;
+        assert(max == 8192);
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(max, experts as int);
+        let q = max / (experts as int);
+        let r = max % (experts as int);
+        if q < 4 {
+            assert(false) by (nonlinear_arith)
+                requires
+                    experts >= 1,
+                    experts <= 256,
+                    max == 8192,
+                    max == q * (experts as int) + r,
+                    0 <= r < (experts as int),
+                    0 <= q < 4;
+        }
+        assert(mlx_matrix_path(MAX_ROUTES, experts));
+    }
+}
+
+/// Rows in the final incomplete `MAX_ROUTES` chunk that MLX routes to the vector path.
+/// Returns `0` when there is no incomplete chunk, when experts is zero, or when the
+/// final chunk selects MLX's matrix path (`B >= 16 && B / E >= 4`).
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        out <= rows,
+        out < MAX_ROUTES,
+        out == if (rows as int) % (MAX_ROUTES as int) != 0
+            && experts > 0
+            && !mlx_matrix_path(((rows as int) % (MAX_ROUTES as int)) as usize, experts)
+        {
+            ((rows as int) % (MAX_ROUTES as int)) as usize
+        } else {
+            0
+        },
+))]
+#[allow(dead_code)]
+pub(crate) fn vector_tail_rows(rows: usize, experts: usize) -> usize {
+    let tail = rows % MAX_ROUTES;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(rows as int, MAX_ROUTES as int);
+        assert(0 <= (rows as int) % (MAX_ROUTES as int) < (MAX_ROUTES as int));
+        assert(((rows as int) % (MAX_ROUTES as int)) <= (rows as int));
+    }
+    if tail == 0 || experts == 0 {
+        return 0;
+    }
+    if tail >= 16 && tail / experts >= 4 {
+        0
+    } else {
+        tail
+    }
+}
+
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
-    use super::{bucket_rows, can_skip_step, fits_ram_budget, plan_readers, pool_capacity};
+    use super::{
+        MAX_ROUTES, PAGE_BYTES, bucket_rows, can_skip_step, fits_ram_budget, page_parts,
+        page_shift, page_word_shift, plan_readers, pool_capacity, vector_tail_rows,
+    };
+
+    #[test]
+    fn page_splits_cover_streamed_ranges_at_both_header_offsets() {
+        for file in [0, 1, 14664, 14704, PAGE_BYTES - 1, usize::MAX] {
+            for addr in [0, 1, 16, 14664, 14704, PAGE_BYTES - 4, usize::MAX] {
+                let skip = page_shift(file, addr);
+                let words = page_word_shift(file, addr);
+                if file % 4 == addr % 4 {
+                    assert_eq!(4 * words, skip);
+                } else {
+                    assert_eq!(words, 0);
+                }
+                assert!(skip < PAGE_BYTES);
+                assert_eq!((addr % PAGE_BYTES + skip) % PAGE_BYTES, file % PAGE_BYTES);
+            }
+            for len in [
+                0,
+                1,
+                PAGE_BYTES - 1,
+                PAGE_BYTES,
+                PAGE_BYTES + 7,
+                16 << 20,
+                usize::MAX,
+            ] {
+                let (head, body) = page_parts(file, len);
+                assert!(head < PAGE_BYTES && head <= len);
+                assert!(body.is_multiple_of(PAGE_BYTES));
+                assert!(len - head - body < PAGE_BYTES);
+                if body != 0 {
+                    assert!((file % PAGE_BYTES + head).is_multiple_of(PAGE_BYTES));
+                }
+            }
+        }
+    }
 
     #[test]
     fn reader_slots_drain_exact_width() {
@@ -270,5 +440,68 @@ mod tests {
         assert_eq!(bucket_rows(2048, 2048), 2048);
         assert_eq!(bucket_rows(2049, 2048), 4096);
         assert_eq!(bucket_rows(19_823, 2048), 20_480);
+    }
+
+    #[test]
+    fn vector_tail_rows_matches_mlx_thresholds() {
+        assert_eq!(vector_tail_rows(15, 1), 15);
+        assert_eq!(vector_tail_rows(16, 1), 0);
+        assert_eq!(vector_tail_rows(16, 4), 0);
+        assert_eq!(vector_tail_rows(16, 5), 16);
+        assert_eq!(vector_tail_rows(19, 5), 19);
+        assert_eq!(vector_tail_rows(20, 5), 0);
+        assert_eq!(vector_tail_rows(23, 5), 0);
+        assert_eq!(vector_tail_rows(24, 6), 0);
+        assert_eq!(vector_tail_rows(25, 6), 0);
+        assert_eq!(vector_tail_rows(24, 7), 24);
+        assert_eq!(vector_tail_rows(16, usize::MAX), 16);
+    }
+
+    #[test]
+    fn vector_tail_rows_only_returns_incomplete_vector_chunk() {
+        assert_eq!(vector_tail_rows(0, 1), 0);
+        assert_eq!(vector_tail_rows(0, 256), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES, 1), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES, 256), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES * 2, 256), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES + 5, 4), 5);
+        assert_eq!(vector_tail_rows(MAX_ROUTES + 15, 1), 15);
+        assert_eq!(vector_tail_rows(MAX_ROUTES + 16, 1), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES + 16, 5), 16);
+        assert_eq!(vector_tail_rows(MAX_ROUTES * 2 - 1, 256), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES * 3 + 12, 256), 12);
+    }
+
+    #[test]
+    fn vector_tail_rows_handles_zero_experts() {
+        assert_eq!(vector_tail_rows(0, 0), 0);
+        assert_eq!(vector_tail_rows(1, 0), 0);
+        assert_eq!(vector_tail_rows(15, 0), 0);
+        assert_eq!(vector_tail_rows(16, 0), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES, 0), 0);
+        assert_eq!(vector_tail_rows(MAX_ROUTES + 5, 0), 0);
+    }
+
+    #[test]
+    fn every_full_chunk_takes_matrix_for_magi2_experts() {
+        for experts in 1..=256 {
+            assert_eq!(vector_tail_rows(MAX_ROUTES, experts), 0);
+            assert_eq!(vector_tail_rows(MAX_ROUTES * 2, experts), 0);
+            assert_eq!(vector_tail_rows(MAX_ROUTES + 15, experts), 15);
+        }
+    }
+
+    #[test]
+    fn vector_tail_rows_handles_large_rows_without_overflow() {
+        let max_tail = MAX_ROUTES - 1;
+        assert_eq!(usize::MAX % MAX_ROUTES, max_tail);
+        assert_eq!(vector_tail_rows(usize::MAX, 1), 0);
+        assert_eq!(vector_tail_rows(usize::MAX, 256), 0);
+        assert_eq!(vector_tail_rows(usize::MAX, usize::MAX), max_tail);
+        assert_eq!(vector_tail_rows(usize::MAX - 8186, 1), 5);
+        assert_eq!(vector_tail_rows(usize::MAX - 8186, 256), 5);
+        assert_eq!(vector_tail_rows(usize::MAX, 2047), 0);
+        assert_eq!(vector_tail_rows(usize::MAX, 2048), max_tail);
+        assert_eq!(vector_tail_rows(16, usize::MAX), 16);
     }
 }

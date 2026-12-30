@@ -4,19 +4,17 @@ use std::ops::Range;
 use anyhow::Result;
 use mlx_rs::Array;
 
-use super::int4::{DenseInt4, Int4, RawInt4, Weights};
+use super::int4::{DenseInt4, Int4, RawSlotPool, Weights};
 
-/// Per-layer resident weight cache in Apple Silicon Unified Memory.
-/// - Non-MoE weights across all 40 layers total ~9.3 GiB and stay resident across steps.
-/// - Up to `ram_cache_layers` routed layers also pin their per-head MoE INT4 weights (~6.4 GiB each).
+/// The expert buffers can outlive a step only when the caller opts into RAM caching.
 pub struct LayerCache {
     floats: HashMap<String, Array>,
     bf16_weights: HashMap<String, Array>,
+    matrices: HashMap<(String, usize, usize), Int4>,
     dense_matrices: HashMap<(String, usize, usize), DenseInt4>,
     pub cache_dense: bool,
     pub pin_moe: bool,
-    moe_heads: Vec<Option<(Int4, Int4)>>,
-    raw_moe_heads: Vec<Option<(RawInt4, RawInt4)>>,
+    pub resident: Option<RawSlotPool>,
 }
 
 impl LayerCache {
@@ -24,11 +22,11 @@ impl LayerCache {
         Self {
             floats: HashMap::new(),
             bf16_weights: HashMap::new(),
+            matrices: HashMap::new(),
             dense_matrices: HashMap::new(),
             cache_dense,
             pin_moe,
-            moe_heads: Vec::new(),
-            raw_moe_heads: Vec::new(),
+            resident: None,
         }
     }
 
@@ -55,6 +53,23 @@ impl LayerCache {
         Ok(a)
     }
 
+    pub fn matrix(
+        &mut self,
+        weights: &Weights<'_>,
+        key: &str,
+        range: Range<usize>,
+    ) -> Result<Int4> {
+        let k = (key.to_string(), range.start, range.end);
+        if let Some(m) = self.matrices.get(&k) {
+            return Ok(m.clone());
+        }
+        let m = weights.matrix(key, range)?;
+        if self.cache_dense {
+            self.matrices.insert(k, m.clone());
+        }
+        Ok(m)
+    }
+
     pub fn dense_matrix(
         &mut self,
         weights: &Weights<'_>,
@@ -70,37 +85,5 @@ impl LayerCache {
             self.dense_matrices.insert(k, m.clone());
         }
         Ok(m)
-    }
-
-    pub fn moe_ready(&self, heads: usize) -> bool {
-        self.pin_moe && self.moe_heads.len() == heads && self.moe_heads.iter().all(|h| h.is_some())
-    }
-
-    pub fn get_head_moe(&self, head: usize) -> Option<&(Int4, Int4)> {
-        self.moe_heads.get(head).and_then(|x| x.as_ref())
-    }
-
-    pub fn set_head_moe(&mut self, heads: usize, head: usize, up: Int4, down: Int4) {
-        if self.moe_heads.len() != heads {
-            self.moe_heads = (0..heads).map(|_| None).collect();
-        }
-        self.moe_heads[head] = Some((up, down));
-    }
-
-    pub fn raw_moe_ready(&self, heads: usize) -> bool {
-        self.pin_moe
-            && self.raw_moe_heads.len() == heads
-            && self.raw_moe_heads.iter().all(|h| h.is_some())
-    }
-
-    pub fn get_head_raw_moe(&self, head: usize) -> Option<&(RawInt4, RawInt4)> {
-        self.raw_moe_heads.get(head).and_then(|x| x.as_ref())
-    }
-
-    pub fn set_head_raw_moe(&mut self, heads: usize, head: usize, up: RawInt4, down: RawInt4) {
-        if self.raw_moe_heads.len() != heads {
-            self.raw_moe_heads = (0..heads).map(|_| None).collect();
-        }
-        self.raw_moe_heads[head] = Some((up, down));
     }
 }

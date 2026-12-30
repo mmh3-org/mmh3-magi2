@@ -62,21 +62,112 @@ fn compare(
     Ok(relative)
 }
 
+fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
+    use engine::int4::{Rotation, swiglu};
+    let rotation = Rotation::new()?;
+    let x = rotation.apply(x)?;
+    // One and two tiles put the tile list in MLX's constant address space.
+    for count in [17, 32, 33, 65, 145] {
+        let tokens: Vec<u32> = (0..count).map(|r| (r * 7 + 3) % 17).collect();
+        let local = vec![0u32; tokens.len()];
+        let plan = engine::tiles::plan_tiles(&local, 1, engine::kernels::CONVROT_TILE_ROWS);
+        let tiles = Array::from_slice(
+            &engine::tiles::pack_tile_words(&plan),
+            &[plan.len() as i32, 3],
+        );
+        let ids = Array::from_slice(&local, &[local.len() as i32]);
+        let rows = Array::from_slice(&tokens, &[tokens.len() as i32]);
+        let mut reference = x.take_axis(&rows, 0)?.expand_dims(1)?;
+        let mut actual = x.clone();
+        for (key, gate) in [("W_gate_up", true), ("W_down", false)] {
+            let packed = weights.raw_matrix(key, 0..1)?;
+            reference = weights.matrix(key, 0..1)?.forward(&reference, Some(&ids))?;
+            if gate {
+                reference = swiglu(&reference)?;
+            }
+            actual = engine::kernels::convrot_expert(&actual, &packed, &tiles, &rows, gate)?;
+            let a = actual.as_type::<f32>()?.contiguous()?;
+            let b = reference.as_type::<f32>()?.contiguous()?;
+            let a = a.try_as_slice::<f32>()?;
+            let b = b.try_as_slice::<f32>()?;
+            ensure!(a.len() == b.len(), "{key} shape mismatch");
+            let mismatches = a
+                .iter()
+                .zip(b)
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            ensure!(
+                mismatches == 0,
+                "{key} differs at {mismatches} of {} BF16 values",
+                a.len()
+            );
+            if gate {
+                reference = rotation.apply(&reference)?;
+                actual = rotation.apply(&actual)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_expert(shard: &Shard) -> Result<f64> {
     let weights = Weights {
         shard,
         prefix: String::new(),
     };
     let x = weights.float("input")?.as_dtype(Dtype::Bfloat16)?;
+    if shard.contains("W_gate_up.weight_codebook") {
+        use mlx_rs::ops::indexing::IndexOp;
+        let rotation = engine::int4::Rotation::new()?;
+        let ids = Array::from_slice(&[0u32; 17], &[17]);
+        let mut values = x.expand_dims(1)?;
+        for key in ["W_gate_up", "W_down"] {
+            let matrix = weights.matrix(key, 0..1)?;
+            let engine::int4::Int4::Codebook(expanded) = &matrix else {
+                anyhow::bail!("expected a codebook bank");
+            };
+            let got = expanded
+                .index(0)
+                .transpose()?
+                .as_type::<f32>()?
+                .contiguous()?;
+            let expected = weights.float(&format!("{key}.expanded"))?;
+            ensure!(
+                got.shape() == expected.shape()
+                    && got
+                        .try_as_slice::<f32>()?
+                        .iter()
+                        .zip(expected.try_as_slice::<f32>()?)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{key} does not match the reference codebook weights"
+            );
+            values = matrix.forward(&rotation.apply(&values)?, Some(&ids))?;
+            if key == "W_gate_up" {
+                values = engine::int4::swiglu(&values)?;
+            }
+        }
+        let actual = values.as_type::<f32>()?.contiguous()?;
+        let expected = shard.floats("expected", 0..17)?;
+        return compare(
+            "codebook expert",
+            actual.try_as_slice::<f32>()?,
+            &expected,
+            &vec![0.; expected.len()],
+            0.01,
+        );
+    }
+    check_exact_expert(&weights, &x)?;
     let up = weights.raw_matrix("W_gate_up", 0..1)?;
     let down = weights.raw_matrix("W_down", 0..1)?;
     let local = vec![0u32; 17];
-    let verified = engine::tiles::plan_tiles(&local, 1, 64);
+    let tokens: Vec<u32> = (0..17).collect();
+    let verified = engine::tiles::plan_tiles(&local, 1, engine::kernels::W4A8_TILE_ROWS);
     let tile_words = engine::tiles::pack_tile_words(&verified);
     let tiles = Array::from_slice(&tile_words, &[verified.len() as i32, 3]);
+    let rows = Array::from_slice(&tokens, &[17]);
     let (x_i8, x_sc) = engine::kernels::fused_convrot_blk256_i8(&x)?;
     let act = engine::kernels::mpp_w4a8_blk_moe_gate_up_swiglu(
-        &x_i8, &x_sc, &up.codes, &up.scales, &tiles,
+        &x_i8, &x_sc, &up.codes, &up.scales, &tiles, &rows, 17,
     )?;
     let (h_i8, h_sc) = engine::kernels::fused_convrot_blk256_i8(&act)?;
     let y =
@@ -93,25 +184,37 @@ fn check_expert(shard: &Shard) -> Result<f64> {
     )
 }
 
-pub fn run(expert_shard: Option<&Path>, pipeline: bool) -> Result<Report> {
-    let tmp = tempfile::tempdir()?;
+fn check_sampler(
+    errors: &mut BTreeMap<String, f64>,
+    expert_shard: Option<&Path>,
+    codebook: bool,
+) -> Result<Option<f64>> {
+    let tmp = crate::run::private_dir(&std::env::temp_dir())?;
     let root = tmp.path();
     let mut command = python_tool("reference.py");
     if let Some(shard) = expert_shard {
+        crate::model::MAGI2.validate_layer(&Shard::open(shard)?, 2)?;
         command.env("MAGI2_EXPERT_SHARD", shard);
     } else {
         command.env_remove("MAGI2_EXPERT_SHARD");
     }
+    command.arg(root);
+    if codebook {
+        command.arg("--codebook");
+    }
     let status = command
-        .arg(root)
         .status()
         .context("starting the pinned PyTorch reference")?;
     ensure!(status.success(), "PyTorch reference failed ({status})");
     let expert_relative_l2 = expert_shard
         .map(|_| check_expert(&Shard::open(&root.join("expert.safetensors"))?))
         .transpose()?;
-    let mut errors = BTreeMap::new();
     let model = Model::open(root, SMALL)?;
+    ensure!(
+        codebook == (model.encoding == crate::model::Encoding::Codebook),
+        "unexpected sampler fixture encoding"
+    );
+    let prefix = if codebook { "codebook/" } else { "" };
     let mut request = Request {
         width: 64,
         height: 64,
@@ -119,6 +222,8 @@ pub fn run(expert_shard: Option<&Path>, pipeline: bool) -> Result<Report> {
         fps: 12.5,
         steps: 2,
         fast: false,
+        w4a8: false,
+        mlx_experts: false,
         experts_per_batch: 3,
         ram_cache_layers: 0,
         step_cache: 0.0,
@@ -155,12 +260,19 @@ pub fn run(expert_shard: Option<&Path>, pipeline: bool) -> Result<Report> {
                         x[..16].copy_from_slice(f);
                     }
                 }
-                let label = format!("{mode}{suffix}/{key}/batch-{batch}");
+                let label = format!("{prefix}{mode}{suffix}/{key}/batch-{batch}");
                 let error = compare(&label, &values, &expected.floats(key, 0..n)?, &noise, 0.025)?;
                 errors.insert(label, error);
             }
         }
     }
+    Ok(expert_relative_l2)
+}
+
+pub fn run(expert_shard: Option<&Path>, pipeline: bool) -> Result<Report> {
+    let mut errors = BTreeMap::new();
+    let expert_relative_l2 = check_sampler(&mut errors, expert_shard, false)?;
+    check_sampler(&mut errors, None, true)?;
     if pipeline {
         let status = python_tool("test_pipeline.py")
             .arg(std::env::current_exe()?)
