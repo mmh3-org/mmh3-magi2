@@ -1,0 +1,399 @@
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
+/// One contiguous same-expert row tile for grouped Metal 4 MPP MoE dispatch.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Tile {
+    pub expert: u32,
+    pub row_start: u32,
+    pub row_end: u32,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn sorted_experts(local: Seq<u32>, experts: int) -> bool {
+        &&& local.len() <= u32::MAX
+        &&& forall |i: int| 0 <= i < local.len() ==> local[i] < experts
+        &&& forall |i: int, j: int| 0 <= i <= j < local.len() ==> local[i] <= local[j]
+    }
+
+    spec fn valid_tile_partition(
+        tiles: Seq<Tile>,
+        local: Seq<u32>,
+        experts: int,
+        tile_rows: int,
+        covered: int,
+    ) -> bool {
+        &&& 0 <= covered <= local.len()
+        &&& if tiles.len() == 0 {
+            covered == 0
+        } else {
+            &&& tiles[0].row_start == 0
+            &&& tiles[tiles.len() - 1].row_end == covered
+        }
+        &&& forall |t: int| 0 <= t < tiles.len() ==> {
+            let tile = #[trigger] tiles[t];
+            &&& tile.expert < experts
+            &&& 0 <= tile.row_start < tile.row_end <= covered
+            &&& tile.row_end - tile.row_start <= tile_rows
+            &&& (t > 0 ==> tiles[t - 1].row_end == tile.row_start)
+            &&& forall |r: int| tile.row_start <= r < tile.row_end ==> #[trigger] local[r] == tile.expert
+        }
+    }
+
+    spec fn valid_swizzle_grid(row_tiles: u32, col_tiles: u32, band: u32) -> bool {
+        &&& row_tiles > 0
+        &&& col_tiles > 0
+        &&& band > 0
+        &&& (row_tiles as int) * (col_tiles as int) <= u32::MAX
+        &&& (band as int) * (col_tiles as int) <= u32::MAX
+    }
+}
+
+/// Partition sorted local expert IDs into contiguous same-expert tiles of height at most
+/// `tile_rows`. Proved lossless: every route in `0..local.len()` belongs to exactly one tile
+/// whose `expert` matches `local[r]`.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        tile_rows > 0,
+        experts <= u32::MAX as usize,
+        sorted_experts(local@, experts as int),
+    ensures
+        valid_tile_partition(out@, local@, experts as int, tile_rows as int, local@.len() as int),
+))]
+#[allow(unused_variables)]
+pub(crate) fn plan_tiles(local: &[u32], experts: usize, tile_rows: usize) -> Vec<Tile> {
+    let mut tiles: Vec<Tile> = Vec::new();
+    let n = local.len();
+    let mut i: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            tile_rows > 0,
+            experts <= u32::MAX as usize,
+            sorted_experts(local@, experts as int),
+            n == local@.len(),
+            0 <= i <= n,
+            valid_tile_partition(tiles@, local@, experts as int, tile_rows as int, i as int),
+        decreases n - i,
+    ))]
+    while i < n {
+        let expert = local[i];
+        let start = i;
+        let max_end = if n - start < tile_rows {
+            n
+        } else {
+            start + tile_rows
+        };
+        let mut end = start + 1;
+
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                tile_rows > 0,
+                experts <= u32::MAX as usize,
+                sorted_experts(local@, experts as int),
+                n == local@.len(),
+                0 <= start < end <= max_end <= n,
+                max_end - start <= tile_rows,
+                expert == local@[start as int],
+                expert < experts,
+                forall |r: int| start <= r < end ==> #[trigger] local@[r] == expert,
+            decreases max_end - end,
+        ))]
+        while end < max_end && local[end] == expert {
+            end += 1;
+        }
+
+        let tile = Tile {
+            expert,
+            row_start: start as u32,
+            row_end: end as u32,
+        };
+        tiles.push(tile);
+        i = end;
+    }
+    tiles
+}
+
+// Banded threadgroup swizzle used by our Metal 4 MPP dense W4A8 kernel (`BAND = 8`).
+// Maps linear threadgroup index `g` onto `(tg_row, tg_col)` in `[0, row_tiles) x [0, col_tiles)`.
+#[cfg(verus_keep_ghost)]
+verus! {
+    spec fn band_swizzle_spec(g: int, row_tiles: int, col_tiles: int, band: int) -> (int, int) {
+        let band_size = band * col_tiles;
+        let b = g / band_size;
+        let in_band = g % band_size;
+        let rem_rows = row_tiles - b * band;
+        let band_rows = if rem_rows < band { rem_rows } else { band };
+        let tg_col = in_band / band_rows;
+        let tg_row = b * band + (in_band % band_rows);
+        (tg_row, tg_col)
+    }
+
+    spec fn band_unswizzle_spec(
+        tg_row: int,
+        tg_col: int,
+        row_tiles: int,
+        col_tiles: int,
+        band: int,
+    ) -> int {
+        let b = tg_row / band;
+        let r_in_band = tg_row % band;
+        let rem_rows = row_tiles - b * band;
+        let band_rows = if rem_rows < band { rem_rows } else { band };
+        b * (band * col_tiles) + tg_col * band_rows + r_in_band
+    }
+
+    proof fn band_swizzle_is_bijection(
+        g: int,
+        row_tiles: int,
+        col_tiles: int,
+        band: int,
+    )
+        requires
+            row_tiles > 0,
+            col_tiles > 0,
+            band > 0,
+            0 <= g < row_tiles * col_tiles,
+        ensures ({
+            let (r, c) = band_swizzle_spec(g, row_tiles, col_tiles, band);
+            &&& 0 <= r < row_tiles
+            &&& 0 <= c < col_tiles
+            &&& band_unswizzle_spec(r, c, row_tiles, col_tiles, band) == g
+        }),
+    {
+        let band_size = band * col_tiles;
+        let b = g / band_size;
+        let in_band = g % band_size;
+        let rem_rows = row_tiles - b * band;
+        let band_rows = if rem_rows < band { rem_rows } else { band };
+        assert(band_size > 0) by (nonlinear_arith) requires band > 0, col_tiles > 0, band_size == band * col_tiles;
+        assert(b >= 0 && 0 <= in_band < band_size && b * band_size + in_band == g) by (nonlinear_arith)
+            requires band_size > 0, g >= 0, b == g / band_size, in_band == g % band_size;
+        assert(b * band < row_tiles) by (nonlinear_arith)
+            requires b * band_size <= g, g < row_tiles * col_tiles, band_size == band * col_tiles, col_tiles > 0;
+        assert(0 < band_rows <= band && band_rows <= rem_rows);
+        assert(in_band < band_rows * col_tiles) by (nonlinear_arith)
+            requires
+                g == b * (band * col_tiles) + in_band,
+                g < row_tiles * col_tiles,
+                in_band < band * col_tiles,
+                rem_rows == row_tiles - b * band,
+                band_rows == (if rem_rows < band { rem_rows } else { band }),
+                col_tiles > 0;
+        let c = in_band / band_rows;
+        let r_in_band = in_band % band_rows;
+        let r = b * band + r_in_band;
+        assert(0 <= c < col_tiles && 0 <= r_in_band < band_rows && c * band_rows + r_in_band == in_band) by (nonlinear_arith)
+            requires band_rows > 0, 0 <= in_band < band_rows * col_tiles, c == in_band / band_rows, r_in_band == in_band % band_rows;
+        assert(0 <= r < row_tiles);
+        assert(r / band == b && r % band == r_in_band) by (nonlinear_arith)
+            requires band > 0, b >= 0, 0 <= r_in_band < band_rows, band_rows <= band, r == b * band + r_in_band;
+        assert(b * (band * col_tiles) + c * band_rows + r_in_band == g) by (nonlinear_arith)
+            requires band_size == band * col_tiles, b * band_size + in_band == g, c * band_rows + r_in_band == in_band;
+    }
+
+    proof fn band_unswizzle_is_inverse(
+        tg_row: int,
+        tg_col: int,
+        row_tiles: int,
+        col_tiles: int,
+        band: int,
+    )
+        requires
+            row_tiles > 0,
+            col_tiles > 0,
+            band > 0,
+            0 <= tg_row < row_tiles,
+            0 <= tg_col < col_tiles,
+        ensures ({
+            let g = band_unswizzle_spec(tg_row, tg_col, row_tiles, col_tiles, band);
+            &&& 0 <= g < row_tiles * col_tiles
+            &&& band_swizzle_spec(g, row_tiles, col_tiles, band) == (tg_row, tg_col)
+        }),
+    {
+        let band_size = band * col_tiles;
+        let b = tg_row / band;
+        let r_in_band = tg_row % band;
+        let rem_rows = row_tiles - b * band;
+        let band_rows = if rem_rows < band { rem_rows } else { band };
+        let in_band = tg_col * band_rows + r_in_band;
+        let g = b * band_size + in_band;
+        assert(b >= 0 && 0 <= r_in_band < band && b * band + r_in_band == tg_row) by (nonlinear_arith)
+            requires band > 0, tg_row >= 0, b == tg_row / band, r_in_band == tg_row % band;
+        assert(0 <= r_in_band < band_rows && 0 < band_rows <= band);
+        assert(0 <= in_band < band_rows * col_tiles && in_band < band_size) by (nonlinear_arith)
+            requires
+                0 <= tg_col < col_tiles,
+                0 <= r_in_band < band_rows,
+                band_rows <= band,
+                in_band == tg_col * band_rows + r_in_band,
+                band_size == band * col_tiles;
+        assert(0 <= g < row_tiles * col_tiles) by (nonlinear_arith)
+            requires
+                col_tiles > 0,
+                band > 0,
+                b >= 0,
+                band_rows > 0,
+                b * band + band_rows <= row_tiles,
+                0 <= in_band < band_rows * col_tiles,
+                band_size == band * col_tiles,
+                g == b * band_size + in_band;
+        assert(g / band_size == b && g % band_size == in_band) by (nonlinear_arith)
+            requires band_size > 0, b >= 0, 0 <= in_band < band_size, g == b * band_size + in_band;
+        assert(in_band / band_rows == tg_col && in_band % band_rows == r_in_band) by (nonlinear_arith)
+            requires band_rows > 0, tg_col >= 0, 0 <= r_in_band < band_rows, in_band == tg_col * band_rows + r_in_band;
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires
+        valid_swizzle_grid(row_tiles, col_tiles, band),
+        (g as int) < (row_tiles as int) * (col_tiles as int),
+    ensures
+        out.0 < row_tiles,
+        out.1 < col_tiles,
+        (out.0 as int, out.1 as int) == band_swizzle_spec(g as int, row_tiles as int, col_tiles as int, band as int),
+))]
+#[allow(dead_code)]
+pub(crate) const fn band_swizzle(g: u32, row_tiles: u32, col_tiles: u32, band: u32) -> (u32, u32) {
+    let band_size = band * col_tiles;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        band_swizzle_is_bijection(g as int, row_tiles as int, col_tiles as int, band as int);
+        assert((band_size as int) > 0) by (nonlinear_arith)
+            requires band > 0, col_tiles > 0, band_size as int == (band as int) * (col_tiles as int);
+    }
+    let b = g / band_size;
+    let in_band = g % band_size;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((b as int) * (band as int) < (row_tiles as int)) by (nonlinear_arith)
+            requires
+                (band_size as int) > 0,
+                (b as int) == (g as int) / (band_size as int),
+                (g as int) < (row_tiles as int) * (col_tiles as int),
+                (band_size as int) == (band as int) * (col_tiles as int),
+                col_tiles > 0;
+    }
+    let rem_rows = row_tiles - b * band;
+    let band_rows = if rem_rows < band { rem_rows } else { band };
+    let tg_col = in_band / band_rows;
+    let tg_row = b * band + (in_band % band_rows);
+    (tg_row, tg_col)
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(g =>
+    requires
+        valid_swizzle_grid(row_tiles, col_tiles, band),
+        tg_row < row_tiles,
+        tg_col < col_tiles,
+    ensures
+        (g as int) < (row_tiles as int) * (col_tiles as int),
+        (g as int) == band_unswizzle_spec(tg_row as int, tg_col as int, row_tiles as int, col_tiles as int, band as int),
+        band_swizzle_spec(g as int, row_tiles as int, col_tiles as int, band as int) == (tg_row as int, tg_col as int),
+))]
+#[allow(dead_code)]
+pub(crate) const fn band_unswizzle(
+    tg_row: u32,
+    tg_col: u32,
+    row_tiles: u32,
+    col_tiles: u32,
+    band: u32,
+) -> u32 {
+    let b = tg_row / band;
+    let r_in_band = tg_row % band;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        band_unswizzle_is_inverse(
+            tg_row as int,
+            tg_col as int,
+            row_tiles as int,
+            col_tiles as int,
+            band as int,
+        );
+        assert((b as int) * (band as int) + (r_in_band as int) == (tg_row as int)) by (nonlinear_arith)
+            requires
+                band > 0,
+                (b as int) == (tg_row as int) / (band as int),
+                (r_in_band as int) == (tg_row as int) % (band as int);
+    }
+    let rem_rows = row_tiles - b * band;
+    let band_rows = if rem_rows < band { rem_rows } else { band };
+    let band_size = band * col_tiles;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert((tg_col as int) * (band_rows as int) + (r_in_band as int) < (band_rows as int) * (col_tiles as int)) by (nonlinear_arith)
+            requires
+                (tg_col as int) < (col_tiles as int),
+                (r_in_band as int) < (band_rows as int);
+        assert((b as int) * (band_size as int) + (tg_col as int) * (band_rows as int) + (r_in_band as int)
+               < (row_tiles as int) * (col_tiles as int)) by (nonlinear_arith)
+            requires
+                col_tiles > 0,
+                (b as int) * (band as int) + (band_rows as int) <= (row_tiles as int),
+                (tg_col as int) * (band_rows as int) + (r_in_band as int) < (band_rows as int) * (col_tiles as int),
+                (band_size as int) == (band as int) * (col_tiles as int);
+    }
+    b * band_size + tg_col * band_rows + r_in_band
+}
+
+/// Flatten verified tiles into `[num_tiles, 3]` u32 metadata for Metal kernel dispatch.
+#[cfg(not(verus_keep_ghost))]
+pub(crate) fn pack_tile_words(tiles: &[Tile]) -> Vec<u32> {
+    let mut words = Vec::with_capacity(tiles.len() * 3);
+    for t in tiles {
+        words.push(t.expert);
+        words.push(t.row_start);
+        words.push(t.row_end);
+    }
+    words
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::{Tile, band_swizzle, band_unswizzle, plan_tiles};
+
+    #[test]
+    fn partitions_sorted_experts_without_crossing_boundaries() {
+        let local = [0, 0, 0, 1, 1, 1, 1, 1, 3];
+        let tiles = plan_tiles(&local, 4, 3);
+        assert_eq!(
+            tiles,
+            vec![
+                Tile {
+                    expert: 0,
+                    row_start: 0,
+                    row_end: 3
+                },
+                Tile {
+                    expert: 1,
+                    row_start: 3,
+                    row_end: 6
+                },
+                Tile {
+                    expert: 1,
+                    row_start: 6,
+                    row_end: 8
+                },
+                Tile {
+                    expert: 3,
+                    row_start: 8,
+                    row_end: 9
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn swizzle_round_trips_non_multiple_band_grid() {
+        let (rows, cols, band) = (157, 80, 8);
+        for g in 0..(rows * cols) {
+            let (r, c) = band_swizzle(g, rows, cols, band);
+            assert_eq!(band_unswizzle(r, c, rows, cols, band), g);
+        }
+    }
+}

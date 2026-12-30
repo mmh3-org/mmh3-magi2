@@ -18,6 +18,9 @@ let
     fileset = lib.fileset.unions [
       ../src/engine/routes.rs
       ../src/engine/routes
+      ../src/engine/tiles.rs
+      ../src/engine/nibble.rs
+      ../src/engine/io_plan.rs
     ];
   };
 in
@@ -32,14 +35,38 @@ runCommand "magi2-verify-routes"
     unzip -q ${archive}
     cd verus-arm64-macos
     export DYLD_FALLBACK_LIBRARY_PATH=${rust}/lib VERUS_Z3_PATH="$PWD/z3"
-    ./rust_verify --sysroot ${rust} --edition=2024 --crate-type=lib --crate-name magi2_routes \
-      --no-cheating --time-expanded --output-json --num-threads 1 ${source}/routes.rs > "$out"
-    jq -e '
-      [."times-ms".smt."smt-run-module-times"[]."function-breakdown"[]
-        | select(.success) | .function | ltrimstr("magi2_routes::")] as $verified |
-      (["buckets", "dispatch", "group_bounds", "routing_is_lossless", "batch_size_preserves_restore"] - $verified) as $missing |
-      if ($missing | length) > 0 then error("Missing proofs \($missing)")
-      else ."verification-results" | .success and ."is-verifying-entire-crate" and .errors == 0
-      end
-    ' "$out"
+
+    verify_crate() {
+      local name="$1"
+      local file="$2"
+      local out_json="$3"
+      shift 3
+      ./rust_verify --sysroot ${rust} --edition=2024 --crate-type=lib --crate-name "$name" \
+        --no-cheating --time-expanded --output-json --num-threads 1 "$file" > "$out_json"
+      jq -e --arg prefix "$name::" --args '
+        [."times-ms".smt."smt-run-module-times"[]."function-breakdown"[]
+          | select(.success) | .function | ltrimstr($prefix)] as $verified |
+        ($ARGS.positional - $verified) as $missing |
+        if ($missing | length) > 0 then error("Missing proofs in \($prefix): \($missing)")
+        else ."verification-results" | .success and ."is-verifying-entire-crate" and .errors == 0
+        end
+      ' "$@" < "$out_json"
+    }
+
+    verify_crate magi2_routes ${source}/routes.rs routes.json \
+      buckets dispatch dispatch_windows group_bounds routing_is_lossless batch_size_preserves_restore
+    verify_crate magi2_tiles ${source}/tiles.rs tiles.json \
+      plan_tiles band_swizzle band_unswizzle band_swizzle_is_bijection
+    verify_crate magi2_nibble ${source}/nibble.rs nibble.json \
+      direct_signed_nibble signed_nibble_matches_xor_affine
+    verify_crate magi2_io_plan ${source}/io_plan.rs io_plan.json \
+      "ReadWorkers::take_slot" plan_readers fits_ram_budget can_skip_step \
+      slot_exclusivity gpu_must_release_before_worker_rewrite pool_capacity bucket_rows
+
+    jq -s '{
+      routes: .[0]."verification-results",
+      tiles: .[1]."verification-results",
+      nibble: .[2]."verification-results",
+      io_plan: .[3]."verification-results"
+    }' routes.json tiles.json nibble.json io_plan.json > "$out"
   ''

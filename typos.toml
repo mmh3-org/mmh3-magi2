@@ -3,6 +3,7 @@ locale = "en-gb"
 
 [default.extend-identifiers]
 Serialize = "Serialize"
+skip_serializing_if = "skip_serializing_if"
 QuantizedMatmulOptions = "QuantizedMatmulOptions"
 quantized_matmul = "quantized_matmul"
 cargoArtifacts = "cargoArtifacts"

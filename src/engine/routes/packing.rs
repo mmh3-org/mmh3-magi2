@@ -30,7 +30,6 @@ verus! {
         &&& start <= e <= b.len()
         &&& tokens.len() == local.len()
         &&& tokens.len() + size(b, start) == size(b, e) + j
-        &&& forall |a: int| start <= a < e ==> #[trigger] b[a]@.len() > 0
         &&& forall |a: int, t: int| start <= a && #[trigger] entry(b, a, t) &&
             (a < e || (a == e && t < j)) ==> {
                 let p = size(b, a) + t - size(b, start);
@@ -38,6 +37,20 @@ verus! {
                 &&& tokens[p] == b[a]@[t] as int / top_k
                 &&& local[p] == a - start
             }
+    }
+
+    spec fn window_aligned(gs: Seq<Group>, count: int, batch: int) -> bool {
+        &&& batch > 0
+        &&& forall |i: int| 0 <= i < gs.len() ==> {
+            let g = #[trigger] gs[i];
+            let s = g.experts.start as int;
+            let e = g.experts.end as int;
+            let expected_end = if s + batch <= count { s + batch } else { count };
+            &&& s % batch == 0
+            &&& e == expected_end
+            &&& g.tokens@.len() > 0
+            &&& (i > 0 ==> gs[i - 1].experts.end <= g.experts.start)
+        }
     }
 
     spec fn last_end(gs: Seq<Group>) -> int {

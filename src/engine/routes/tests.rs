@@ -1,4 +1,4 @@
-use super::{RouteError, dispatch};
+use super::{RouteError, dispatch, dispatch_windows};
 
 #[test]
 fn batches_skip_cold_experts_and_restore_original_order() -> Result<(), RouteError> {
@@ -84,4 +84,40 @@ fn repeated_experts_span_multiple_metal_tiles() {
     let mut ids = vec![4; 16_384];
     ids.extend([7, 1, 7, 2, 3, 7, 1, 4]);
     agrees_with_stable_sort(&ids, 256, 8, 16);
+}
+
+#[test]
+fn window_dispatch_aligns_windows_and_preserves_stable_order() -> Result<(), RouteError> {
+    let ids = [5, 0, 4, 0, 5];
+    let plan = dispatch_windows(&ids, 6, 1, 2)?;
+    let groups: Vec<_> = plan.groups.iter().map(|g| g.experts.clone()).collect();
+    // Window 2..4 is empty and skipped; windows 0..2 and 4..6 stay aligned.
+    assert_eq!(groups, [0..2, 4..6]);
+    for n in 0..=6 {
+        for bits in 0..4u32.pow(n) {
+            let ids: Vec<_> = (0..n).map(|i| (bits >> (2 * i)) & 3).collect();
+            for k in 1..=3 {
+                for batch in 1..=4 {
+                    let p = dispatch_windows(&ids, 4, k, batch)?;
+                    let mut order: Vec<_> = (0..ids.len()).collect();
+                    order.sort_by_key(|&route| ids[route]);
+                    let mut row = 0;
+                    for g in &p.groups {
+                        assert_eq!(g.experts.start % batch, 0);
+                        assert_eq!(g.experts.end, (g.experts.start + batch).min(4));
+                        assert!(!g.tokens.is_empty());
+                        for (&token, &local) in g.tokens.iter().zip(&g.local) {
+                            let route = order[row];
+                            assert_eq!(p.restore[route] as usize, row);
+                            assert_eq!(token as usize, route / k);
+                            assert_eq!(g.experts.start + local as usize, ids[route] as usize);
+                            row += 1;
+                        }
+                    }
+                    assert_eq!(row, ids.len());
+                }
+            }
+        }
+    }
+    Ok(())
 }
