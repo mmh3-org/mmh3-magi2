@@ -2,13 +2,24 @@
 
 An experimental Rust harness for [Sand AI MAGI-2](https://github.com/SandAI-org/MAGI-2) on Apple silicon. It streams the [full INT4 ConvRot checkpoint](https://huggingface.co/mesmertech/MAGI-2-INT4-ConvRot/tree/8896fed3ef8ee20b12bc317a4283e4247e6931da) from local storage and samples video and audio together on Metal.
 
-**Measured on an M5 Max with 128 GiB of unified memory and an internal SSD.**
-- **Reference 16-step baseline (revision `fe0f153`)**: 41 frames at 896 × 512 and 3.28 seconds of stereo audio took 64 minutes 13 seconds end-to-end (~235 s per 40-layer step).
-- **Current Metal 4 MPP + zero-copy streaming build** (`--experts-per-batch 32 --ram-cache-layers 0`, single 40-layer step at 896 × 512 · 41 frames): **83.81 s** active (~2.8× faster per step, **6.56 GiB** MLX peak, ~2 GiB RSS; cosine similarity 0.9988 video / 0.9997 audio vs BF16 reference).
-- **End-to-end 5.2-second clip (640 × 352, 65 frames at 12.5 fps, 44.1 kHz stereo AAC)** with `--fast --step-cache 0.22 --experts-per-batch 32 --ram-cache-layers 0 --mps-decode`: **12 minutes 32 seconds** active sampling (3 step-cache hits, **7.80 GiB** MLX peak, **2.54 GiB** peak RSS) + **24.1 s** MPS decoding (**12 minutes 57 seconds** sample + decode; 17 minutes 00 seconds including 243.8 s CPU prompt encoding).
-- **End-to-end 3.28-second clip (896 × 512, 41 frames at 12.5 fps)** with `--fast --step-cache 0.22 --experts-per-batch 32 --ram-cache-layers 0 --mps-decode`: **14 minutes 49 seconds** active sampling + **48.4 s** MPS decoding (SSIM 0.8724 / PSNR 25.07 dB vs the 16-step Euler reference).
+The default path uses 16 Euler steps, signed INT4 weights, BF16 activations and CPU prompt encoding and decoding. It keeps the same schedule, resolution and audio generation as the original harness. The specialised M5 Max kernels preserve the order of rounding at the points where a small change can send a token to different experts.
 
-The minimum system memory remains unmeasured, though the default streaming path (`--ram-cache-layers 0`) keeps active MLX allocations under 8 GiB across multi-step runs.
+## Measurements
+
+We tested an M5 Max with 128 GiB of unified memory and an internal SSD. The minimum system memory needed to generate a clip is unknown. MLX peaks exclude the prompt encoder, decoder, file cache and other processes.
+
+| Workload | Configuration | Active time | Comparison |
+| --- | --- | ---: | --- |
+| 896 × 512, 41 frames, 16 steps, stereo AAC | Original harness `fe0f153` | 64 min 13 s | Reference MP4 |
+| Same clip and seed | Earlier streamed implementation | 51 min 24 s | Identical latents and MP4 |
+| One 40-layer pass on the same prepared input | Original MLX projections | 146.28 s | Reference video and audio tensors |
+| Same pass | Specialised Metal kernels with fused routing, 16 experts per batch | 88.70 s | Identical output file, 4.36 GiB peak MLX allocation |
+| 41-frame latents to MP4, 512-pixel tiles | CPU video and audio | 200.08 s | Reference MP4 |
+| Same latents and tile size | Metal convolutions, CPU audio | 23.94 s | Byte-identical MP4 |
+
+Active time includes work from launch to output for whole clips. The one-pass tests omit text encoding and decoding. The last two rows include the audio decoder and FFmpeg. They reuse the same saved latents and omit sampling. The Mac was shared. Times exclude time paused for other jobs, and runs made at different times can differ in cache state and memory pressure. These are individual observations. Equality is for the measured inputs and software versions.
+
+The older 17-minute result at 640 × 352 used a different workload with INT8 activations, ten steps, residual reuse and GPU video decoding. In a separate 896 × 512 comparison on the same seed those settings gave SSIM 0.8724 and PSNR 25.07 dB against the 16-step reference. Keep them off for fidelity comparisons.
 
 **Model terms** — Read the [MAGI Model Community License Agreement](licences/MAGI-2.txt), including its restrictions on commercial use, model training and acceptable use, and the [upstream notice](NOTICE) before using the model. Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. This is an independent implementation. No model weights are included.
 
@@ -32,7 +43,7 @@ The lightweight `magi2` package contains the native CLI. The default package als
 ## Plan storage before downloading
 
 ```sh
-models=/Volumes/fast-ssd/magi2
+models="$HOME/.cache/magi2-metal/models"
 nix run . -- weights --models "$models" --i2v
 ```
 
@@ -46,7 +57,13 @@ nix run .#magi2 -- check --model "$models/MAGI-2-INT4-ConvRot"
 nix run . -- verify --expert-shard "$models/MAGI-2-INT4-ConvRot/model-00004-of-00041.safetensors"
 ```
 
-`check` validates the index, shard lengths, tensor ranges, shapes, dtypes and quantisation metadata without reading the full payload. It does not verify checksums. The optional expert check reads the first expert's gate, up and down projections in layer 2 and compares them with PyTorch. MAGI-2 Preview and other quantisation formats have different layouts.
+`check` validates the index, shard lengths, tensor ranges, shapes, dtypes and quantisation metadata without reading the full payload. It does not verify checksums. The optional expert check reads the first expert's gate, up and down projections in layer 2 and compares them with PyTorch.
+
+### Alternative checkpoint
+
+The [W4A8 ConvRot checkpoint](https://huggingface.co/mesmertech/MAGI-2-W4A8-ConvRot/tree/5ea800990cb60b6bdf08a1cc670e2c250e18d9a3) uses 16 reconstruction levels with E4M3 relative scales. Its transformer alone is about 275 GB. Plan with `nix run . -- weights --encoding codebook --models "$models"`, then add `--download` to fetch it. Use `--encoding codebook` with `plan` and `generate`. The checkpoint lives in `$models/MAGI-2-W4A8-ConvRot`. The native `check` and `sample` commands detect the encoding from the model.
+
+The codebook kernel expands each projection to BF16 on the GPU and keeps activations in BF16. We checked real expert weights and a single routed layer, plus a synthetic model. A complete video from that checkpoint remains untested. This path requires streaming and does not accept `--w4a8`, `--ram-cache-layers` above zero or `--mlx-experts`.
 
 ## Generate a clip
 
@@ -57,16 +74,38 @@ nix run . -- generate --models "$models" --prompt-file prompt.txt \
   --seed 42 --out boat.mp4
 ```
 
-For a shorter run, replace `--steps 16` with `--fast`, optionally add `--step-cache 0.22` (adaptive first-block residual caching for middle steps), `--experts-per-batch 32`, and `--mps-decode` for GPU video decoding, and choose a new output file.
+On the tested M5 Max, this runs the full 16-step schedule at the comparison resolution. A five-second request yields 65 frames at 12.5 fps (5.2 seconds). The two Metal switches accelerate only prompt projection and video decoding.
 
 ```sh
 nix run . -- generate --models "$models" --prompt-file prompt.txt \
-  --width 640 --height 352 --seconds 5 --fps 12.5 --fast \
+  --width 896 --height 512 --seconds 5 --fps 12.5 --steps 16 \
+  --metal-text --metal-decode --seed 42 --out boat-896.mp4
+```
+
+### Compare speed and fidelity
+
+Keep the same prompt bytes, seed, dimensions, frame rate, expert batch size and decoder settings. Start with the defaults. To compare the previous sampler maths on the same signed weights, add `--mlx-experts`. This selects MLX `gather_qmm`, the original normalisation, residual updates and attention layout. Use distinct output paths.
+
+| Option | What changes |
+| --- | --- |
+| `--ram-cache-layers N` | Retain dense weights and the first N routed layers across steps. Each routed layer costs about 6 GiB in addition to the dense cache. Swapping can outweigh any saving in reads. |
+| `--experts-per-batch N` | Change the number of experts read together, from 1 to 256. This can change which MLX projection is used on a partial batch. |
+| `--w4a8` | Use the signed checkpoint with INT8 activations in eligible projections and attention. This can change routing. |
+| `--fast` | Use the [ten-step schedule](https://github.com/hibalos/magi2-single-gpu-bench#readme) with Euler updates for video and variable-step Adams–Bashforth for intermediate audio updates. Omit `--fast` to set `--steps N` and use the original Euler schedule. |
+| `--step-cache 0.22` | Reuse the middle 36-layer residual when the accumulated change in outer blocks is small. The default threshold is zero. |
+| `--metal-text` | Run only the large BF16 Qwen3.5-27B projections on Metal. The kernel follows the pinned arm64 CPU dot-product order. The other operations stay on the CPU. Incompatible with `--mps-text`. |
+| `--mps-text` | Encode the prompt on the Apple GPU. Text features can change. |
+| `--metal-decode` | Run Turbo-VAED convolutions on Metal with FP32 fused multiply-adds in the pinned CPU order. Keep normalisation, tiling and audio on the CPU. Mutually exclusive with `--mps-decode`. |
+| `--mps-decode` | Decode the full video network on the Apple GPU. Pixels can change. Audio stays on the CPU. |
+
+For example, to reproduce the settings of the earlier short run, use the following command. Expect differences in motion, fine detail and audio.
+
+```sh
+nix run . -- generate --models "$models" --prompt-file prompt.txt \
+  --width 640 --height 352 --seconds 5 --fps 12.5 --fast --w4a8 \
   --step-cache 0.22 --experts-per-batch 32 --mps-decode \
   --seed 42 --out boat-fast.mp4
 ```
-
-The default still uses 16 Euler steps with `--step-cache 0` and CPU decoding. An explicit `--steps N` keeps the original Euler schedule. The experimental `--fast` mode follows the [ten-step schedule from hibalos](https://github.com/hibalos/magi2-single-gpu-bench#readme). Both modalities follow the same clock, `u = (1 − i / 10)^1.25`, with shifts of 7 for video and 3 for audio. Video uses Euler throughout. Audio uses variable-step Adams–Bashforth with the interval ratio capped at 1.2, falling back to Euler on the first and last updates. `--step-cache` compares the outer-block residual change across consecutive steps and reuses the middle 36-layer residual when accumulated drift stays within threshold (boundary steps `0, 1, N-2, N-1` are formally guaranteed never to skip). `--mps-decode` decodes video latents on the Apple GPU via PyTorch MPS (pixels differ slightly from CPU decoding; audio stays identical). `--ram-cache-layers N` optionally pins dense weights and `N` routed MoE layers in unified RAM (~6.4 GiB each) across steps; keeping the default `0` streams weights with minimal RAM. Motion, fine detail and sound can change under `--fast` or `--step-cache` even at the same seed.
 
 Add `--image frame.png` for first-frame conditioning. Use a PNG or JPEG. The output directory must exist. The CLI refuses to overwrite an output and publishes the MP4 only after decoding succeeds.
 
@@ -76,13 +115,21 @@ Dimensions must be multiples of 16, at least 32 pixels per side, with at most 12
 
 `residual_bytes_without_text` is the size of one BF16 tensor holding all four residual streams for video and audio. Text, working buffers and the encoders require additional memory. `max_text_tokens` reports the remaining token budget for the selected clip, capped at 16,384.
 
+### Experimental Preview Refiner
+
+The optional `generate --refine` mode requires three [Preview](https://github.com/SandAI-org/MAGI-2-preview/tree/f68a0f9bbccbea56e0177a9bd912abc3b18ffe61) Refiner shards under `$models/MAGI-2-preview/refiner`. The base downloader does not fetch them. The base pass uses 12.5 fps at roughly half the target dimensions, aligned to the codec grid. The Refiner uses five FlowUniPC steps, local 3D attention and `2T − 1` latent frames. It preserves the base audio. `--refine-cfg 1` omits the negative pass.
+
+A five-second request starts with 17 latent frames and refines to 33. At 25 fps the decoder holds the last frame for a total of 130 frames. At 12.5 fps it keeps every other frame for 65 frames. Both outputs last 5.2 seconds. The standalone `refine` command accepts saved latents and prompt features. Its `--latent-frames` option overrides the temporal grid.
+
+This combination of the original base model and Preview Refiner is experimental. Tests with a person jumping rope showed blurred faces and duplicate ropes even with the full temporal grid. Use the native resolution for visual comparisons.
+
 ## How it works
 
-- The workflow follows the local CLI approach of [mmh3](https://github.com/mmh3-org/mmh3). A CPU process encodes prompt features with Qwen3.5-27B and optionally encodes one image with the Wan VAE. That process exits before sampling.
-- Rust runs all transformer layers, including multimodal rotary embeddings, attention with sink logits, four residual streams, the expert router and joint video and audio updates. On Apple silicon with Metal 4 MPP, dense projections and grouped MoE experts run custom JIT `int8 × int8 -> int32` W4A8 matrix kernels with 1-pass Kronecker ConvRot256 + per-256-block INT8 quantisation, direct signed 4-bit register unpacking (no CPU XOR or BF16 scale/bias expansion), and a 256-thread GQA-8 lockstep INT8-QK / FP16-V Flash Attention kernel with fused attention sinks and per-head gating.
-- Routed MoE shards are opened with `F_NOCACHE` and streamed by up to 8 parallel workers directly (`pread`) into a persistent zero-copy ring pool of shared `MTLBuffer`s (`RawSlotPool`). Fixed aligned expert windows (`dispatch_windows`) allow prefetching to start at the beginning of each layer in parallel with attention and dense projections, and 2,048-row activation bucketing keeps MLX's buffer cache reuse high across all 40 layers. `--experts-per-batch` defaults to 16 per head (`32` is recommended on 32 GiB+ Macs). Its packed byte count excludes activations and MLX buffers.
-- Row-wise operations run in blocks of up to 2,048 tokens to limit temporary memory use. The sampler lets MLX reuse up to 4 GiB of idle buffers and clears the cache before decoding. Attention still spans the entire sequence. The Nix packages and shells set `MLX_ENABLE_TF32=0` to preserve FP32 projections on the M5. Keep that setting when running a raw Cargo binary.
-- A separate process decodes the final latents with Turbo-VAED (CPU by default, or GPU via `--mps-decode`) and EAR VAE. FFmpeg writes H.264 and stereo AAC. No ComfyUI server is required.
+- The [mmh3](https://github.com/mmh3-org/mmh3) style CLI prepares the prompt with Qwen3.5-27B and optionally encodes the first frame with the Wan VAE. This process exits before sampling.
+- Rust runs 40 joint video and audio transformer layers. Attention uses 64 query heads, eight key/value heads, rotary positions and sink logits. Each routed layer selects eight out of 256 experts for each of 16 router heads.
+- The signed path reads expert windows into shared Metal buffers. Up to eight readers fill slots in parallel. The GPU consumes windows in order before the readers may reuse the slots. On macOS the sampler requests `F_NOCACHE` for streamed weights. The reader matches the file and buffer offsets within a 16 KiB page and reads partial pages separately. If a packed tensor begins between 32-bit words, it falls back to ordinary reads.
+- The BF16 expert kernel handles up to 32 rows per tile. It expands four signed INT4 codes per halfword, rounds the channel scale to BF16 and accumulates in FP32. It fuses the gated activation into the first projection. Small final batches that used MLX vector maths in the original ordering still take the vector path, even when a storage window cuts through one.
+- Residual streams and rotary normalisation use FP32 intermediates. Row blocks limit temporary memory and attention spans the full sequence. The decoder runs Turbo-VAED and EAR VAE in a separate process. The Metal decoder reads the twofold nearest-neighbour upsample directly inside the spatial convolution. It preserves the CPU order of FP32 multiply-adds. FFmpeg writes H.264 and stereo AAC.
 
 For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-ConvRot" --input conditions.safetensors --out latents.safetensors` skips Python. Use the same clip options as the input. Both files use contiguous F32 tensors.
 
@@ -101,14 +148,17 @@ For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-Con
 nix build .#verify-routes --no-link
 ```
 
-The optional Nix target checks **77 Verus proof obligations** (0 errors, `--no-cheating`, entire-crate verification) across four zero-overhead control-plane modules. The ordinary Rust build omits ghost proofs. No weights or GPU are needed for this check.
+The optional Nix target verified 92 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
 
-- [src/engine/routes.rs](src/engine/routes.rs) (**29 verified**): proves both `dispatch` and aligned-window `dispatch_windows` are lossless, stable-ordered, and batch-size invariant over the restore index.
-- [src/engine/tiles.rs](src/engine/tiles.rs) (**28 verified**): proves `plan_tiles` partitions sorted expert routes into contiguous, disjoint, same-expert tiles covering `0..local.len()`, and proves the `BAND=8` dense Metal GEMM swizzle is a total bijection.
-- [src/engine/nibble.rs](src/engine/nibble.rs) (**7 verified**): Z3 `bit_vector` proof over all $2^{32} \times 8$ inputs that direct two's-complement 4-bit register unpacking matches legacy `(word ^ 0x8888_8888) - 8`.
-- [src/engine/io_plan.rs](src/engine/io_plan.rs) (**13 verified**): proves `ReadWorkers::take_slot`, `plan_readers`, overflow-free `fits_ram_budget`, boundary-safe `can_skip_step` (steps `0, 1, N-2, N-1` and `threshold == 0` never skip), `SlotState` Worker/GPU exclusivity, `pool_capacity`, and non-truncating `bucket_rows`.
+| Module | Verified | Properties |
+| --- | ---: | --- |
+| [routes](src/engine/routes.rs) | 29 | Both routing plans preserve every row and its restore index regardless of batch size. |
+| [tiles](src/engine/tiles.rs) | 28 | Tiles cover each expert's rows without overlap. The dense matrix kernel's band permutation is a bijection. |
+| [nibble](src/engine/nibble.rs) | 9 | For every 32-bit word and all eight positions, both the signed byte shifts and the four-lane halfword unpack agree with affine decoding. |
+| [io_plan](src/engine/io_plan.rs) | 21 | File and buffer page offsets, word alignment, read boundaries, reader capacity, slot ownership states, RAM budget arithmetic, cache boundaries, row rounding and the final projection chunk follow their specifications. |
+| [refiner_grid](src/engine/refiner_grid.rs) | 5 | Checked voxel counts respect the size limit and a successful inverse restores the input permutation. |
 
-The proofs cover CPU control-plane invariants and arithmetic equivalences. Kernel precision, numerical agreement across quantised paths and video quality are checked separately by `magi2 verify` and end-to-end runs.
+The projection rule assumes the pinned MLX implementation and at most 256 experts per head. For example, a full chunk of 8,192 rows takes the matrix path. A short final chunk can take a vector path with different rounding. The proof checks the selection arithmetic. The behaviour of actual worker threads, GPU execution, floating-point results and video quality require separate tests.
 
 ## Develop
 
@@ -121,5 +171,11 @@ nix develop .#media --command cargo run --release --locked -- verify
 ```
 
 The default development shell provides the Rust toolchain, CMake, formatting and repository hooks. The media shell adds the environment for the Python tools. GPU tests run separately with `cargo test --release --locked -- --ignored --test-threads=1`. On Unix hosts without Metal, `cargo test --locked --no-default-features` exercises the planner and shard reader.
+
+The local Metal tests compare all seven supported Qwen projection shapes and the Turbo-VAED convolutions with the pinned CPU implementation. They cover partial tiles, temporal boundaries and widths that leave a partial group of four pixels.
+
+```sh
+nix develop .#media --command sh -c 'MAGI2_TEST_METAL=1 "$MAGI2_PYTHON" -B tools/test_bridge.py'
+```
 
 The numerical reference uses the pinned backend's original CPU streaming implementation. The native sampler, file reader, process orchestration and verification fixtures live in this repository. See [Sand AI's implementation](https://github.com/SandAI-org/MAGI-2/tree/bb7cae9e853ea0e598c585470ec6cc4bbeffaffe) for the original architecture and [the wrapper notices](https://github.com/mesmerlord/ComfyUI-MAGI2Wrapper/blob/4ce06d8a6962b66ae15bd92aca74572e2e00354a/THIRD_PARTY_LICENSES.md) for component credits.
