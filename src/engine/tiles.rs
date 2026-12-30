@@ -398,6 +398,83 @@ mod tests {
     }
 }
 
+// The Metal output index packs 64 heads of width 128 in a uint.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_ATTENTION_ROWS: i32 = 524_287;
+const _: () = assert!(MAX_ATTENTION_ROWS as u32 == u32::MAX / (64 * 128));
+
+#[cfg_attr(verus_keep_ghost, verus_spec(elements =>
+    requires 1 <= rows <= MAX_ATTENTION_ROWS,
+    ensures
+        0 < elements <= 536870912,
+        elements % 32768 == 0,
+        (elements as int / 8) % 256 == 0,
+        rows as int <= (elements as int) / 1024 < rows as int + 32,
+))]
+pub(crate) const fn attention_bank_elements(rows: i32) -> i32 {
+    ((rows + 31) / 32) * 32768
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    proof fn attention_head_group(z: int, group: int, padded: int, start: int, cell: int)
+        requires
+            0 <= z < 16, 0 <= group < 4,
+            32 <= padded <= 524288, 0 <= start <= padded - 32,
+            0 <= cell < 4096,
+        ensures ({
+            let head = z * 4 + group;
+            let offset = (head / 8) * padded * 128 + start * 128 + cell;
+            &&& 0 <= head < 64
+            &&& head / 8 == z / 2
+            &&& 0 <= offset < padded * 1024 <= 536870912
+        }),
+    {
+        let head = z * 4 + group;
+        assert(0 <= head / 8 <= 7);
+        assert(0 <= (head / 8) * padded <= 7 * padded) by (nonlinear_arith)
+            requires 0 <= head / 8 <= 7, 32 <= padded;
+    }
+
+    #[verifier::bit_vector]
+    proof fn attention_reads_the_written_cell(index: u32)
+        requires index < 4096u32,
+        ensures ({
+            let pair = index >> 3u32;
+            let lane = pair & 31u32;
+            let y = ((lane & 16u32) >> 2u32) | ((lane >> 1u32) & 3u32);
+            let x = ((lane & 1u32) << 2u32) | (lane & 8u32);
+            let row = ((pair >> 8u32) << 4u32) | y | ((index & 4u32) << 1u32);
+            let col = (((pair >> 5u32) & 7u32) << 4u32) | x | (index & 3u32);
+            let read_lane = ((row & 4u32) << 2u32) | (col & 8u32)
+                | ((row & 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            let recovered = ((row >> 4u32) << 11u32) | ((col >> 4u32) << 8u32)
+                | (read_lane << 3u32) | ((row & 8u32) >> 1u32) | (col & 3u32);
+            &&& row < 32u32
+            &&& col < 128u32
+            &&& recovered == index
+        }),
+    {}
+
+    #[verifier::bit_vector]
+    proof fn attention_covers_the_block(row: u32, col: u32)
+        requires row < 32u32, col < 128u32,
+        ensures ({
+            let lane = ((row & 4u32) << 2u32) | (col & 8u32)
+                | ((row & 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            let index = ((row >> 4u32) << 11u32) | ((col >> 4u32) << 8u32)
+                | (lane << 3u32) | ((row & 8u32) >> 1u32) | (col & 3u32);
+            let pair = index >> 3u32;
+            let slot = pair & 31u32;
+            let y = ((slot & 16u32) >> 2u32) | ((slot >> 1u32) & 3u32);
+            let x = ((slot & 1u32) << 2u32) | (slot & 8u32);
+            &&& index < 4096u32
+            &&& ((pair >> 8u32) << 4u32) | y | ((index & 4u32) << 1u32) == row
+            &&& (((pair >> 5u32) & 7u32) << 4u32) | x | (index & 3u32) == col
+        }),
+    {}
+}
+
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PROJECTION_ROWS: usize = 2048;
 

@@ -2,7 +2,8 @@
 
 mod gqa;
 pub(super) mod projections;
-pub(super) use gqa::{MAX_ROWS as MAX_ATTENTION_ROWS, full_gqa};
+pub(super) use crate::engine::tiles::MAX_ATTENTION_ROWS;
+pub(super) use gqa::full_gqa;
 
 use anyhow::{Context, Result, ensure};
 use mlx_rs::{
@@ -2452,7 +2453,7 @@ mod tests {
     #[ignore = "uses the local Metal device"]
     fn gated_attention_matches_full_and_partial_key_blocks() -> Result<()> {
         let sinks = fixture(&[64], 413).as_dtype(Dtype::Bfloat16)?;
-        for rows in [9, 31, 32, 33, 63, 64, 65, 267, 515] {
+        for rows in (9..=96).chain([127, 128, 129, 267, 515, 1025]) {
             let q = fixture(&[1, 64, rows, 128], 7).as_dtype(Dtype::Bfloat16)?;
             let k = fixture(&[1, 8, rows, 128], 31).as_dtype(Dtype::Bfloat16)?;
             let v = fixture(&[1, rows, 8, 128], 79)
@@ -2469,6 +2470,49 @@ mod tests {
             )?;
             let expected = fused_attn_gate_transpose(&y, &gates)?;
             exact(&full_gqa(&q, &k, &v, &sinks, &gates)?, &expected)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn attention_preserves_cancellation_across_key_halves() -> Result<()> {
+        // Each pair of identical keys contributes nearly opposite values.
+        // An alternative grouping of the FP32 products can change the BF16 result.
+        for rows in [31, 32, 33, 63, 64, 65, 129, 513] {
+            let q = fixture(&[1, 64, rows, 128], 211).as_dtype(Dtype::Bfloat16)?;
+            let sinks = fixture(&[64], 33).as_dtype(Dtype::Bfloat16)?;
+            let gate = mlx_rs::ops::sigmoid(fixture(&[rows, 64], 199))?;
+            let mut keys = Vec::new();
+            let mut values = Vec::new();
+            for h in 0..8 {
+                for r in 0..rows {
+                    for c in 0..128 {
+                        keys.push(((h * 7 + r % 16 * 3 + c * 5) % 19 - 9) as f32 / 8.);
+                        let v = if r % 16 == 15 {
+                            1. / 4096.
+                        } else {
+                            ((c + h + r % 16) % 7 + 1) as f32
+                        };
+                        values.push(if r % 32 < 16 || r % 16 == 15 { v } else { -v });
+                    }
+                }
+            }
+            let shape = [1, 8, rows, 128];
+            let k = Array::from_slice(&keys, &shape).as_dtype(Dtype::Bfloat16)?;
+            let v = Array::from_slice(&values, &shape).as_dtype(Dtype::Bfloat16)?;
+            let y = mlx_rs::fast::scaled_dot_product_attention(
+                &q,
+                &k,
+                &v,
+                128f32.sqrt().recip(),
+                None,
+                &sinks,
+            )?;
+            exact(
+                &full_gqa(&q, &k, &v, &sinks, &gate)?,
+                &fused_attn_gate_transpose(&y, &gate)?,
+            )?;
         }
         Ok(())
     }
