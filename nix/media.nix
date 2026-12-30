@@ -80,6 +80,12 @@ in
     MAGI2_PYTHON = "${python}/bin/python3";
     MAGI2_BACKEND = "${backend}";
     MAGI2_TOOLS = "${../tools}";
+    MAGI2_REF_TEXT = toString (
+      pkgs.fetchurl {
+        url = "https://raw.githubusercontent.com/SandAI-org/MAGI-2-preview/f68a0f9bbccbea56e0177a9bd912abc3b18ffe61/inference/model/qwen35.py";
+        hash = "sha256-tqPYD53tExEj+jzbSauVR5POFSGiDu5ioddBJm8ooXA=";
+      }
+    );
     IMAGEIO_FFMPEG_EXE = pkgs.lib.getExe ffmpeg;
   };
 }

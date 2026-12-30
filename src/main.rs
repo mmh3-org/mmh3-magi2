@@ -42,6 +42,9 @@ enum Action {
     /// Denoise prepared video and audio latents with the native Metal sampler.
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
     Sample(run::Sample),
+    /// Upscale and refine video latents on Metal using the MAGI-2 Preview Refiner.
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    Refine(run::Refine),
     /// Encode a prompt, sample on Metal and decode a video with audio.
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
     Generate(run::Generate),
@@ -67,6 +70,8 @@ fn main() -> Result<()> {
         Action::Weights(args) => args.run()?,
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
         Action::Sample(args) => args.run()?,
+        #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+        Action::Refine(args) => args.run()?,
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
         Action::Generate(args) => args.run()?,
         #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]

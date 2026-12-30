@@ -20,6 +20,8 @@ from safetensors.torch import load_file, save_file
 sys.dont_write_bytecode = True
 
 import bridge  # noqa: E402
+import qwen_metal  # noqa: E402
+import turbo_metal  # noqa: E402
 
 BACKEND = os.environ.get("MAGI2_BACKEND")
 
@@ -28,6 +30,50 @@ def touch(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"")
     return path
+
+
+class ProjectionTests(unittest.TestCase):
+    def test_install_only_replaces_qwen_projections(self):
+        with torch.device("meta"):
+            layer = torch.nn.Sequential(
+                torch.nn.Linear(5120, 10240, bias=False),
+                torch.nn.Linear(5120, 48, bias=False),
+                torch.nn.Linear(5120, 1024, bias=True),
+                torch.nn.Linear(6144, 17408, bias=False),
+            )
+        with patch.object(torch.mps, "compile_shader"):
+            self.assertEqual(qwen_metal.install([layer]), [{"0.weight"}])
+        self.assertIsInstance(layer[0], qwen_metal.Projection)
+        for op in list(layer)[1:]:
+            self.assertIsInstance(op, torch.nn.Linear)
+
+    def test_invalid_weight_cannot_reach_shader(self):
+        x = torch.zeros((1, 5120), dtype=torch.bfloat16)
+        for shape in ((7, 5120), (5120,), (1024, 5120)):
+            with self.subTest(shape=shape), self.assertRaises(ValueError):
+                qwen_metal.Projection(torch.empty(shape, dtype=x.dtype), None)(x)
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_projections_match_cpu_with_partial_tiles(self):
+        g = torch.Generator().manual_seed(42)
+        with torch.inference_mode(), torch.device("meta"):
+            layers = [
+                torch.nn.Sequential(torch.nn.Linear(k, n, bias=False))
+                for n, k in sorted(qwen_metal.PROJECTIONS)
+            ]
+        with torch.inference_mode():
+            qwen_metal.install(layers)
+            for layer in layers:
+                op = layer[0]
+                n, k = op.weight.shape
+                with self.subTest(n=n, k=k):
+                    weight = torch.randn((n, k), dtype=torch.bfloat16, generator=g)
+                    x = torch.randn((1, 9, k), dtype=torch.bfloat16, generator=g)
+                    op.load_state_dict({"weight": weight.to("mps")}, assign=True)
+                    torch.testing.assert_close(
+                        op(x), F.linear(x, weight), rtol=0, atol=0
+                    )
+                    op.to_empty(device="meta")
 
 
 class NoiseTests(unittest.TestCase):
@@ -123,6 +169,233 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(seen[0].shape, (1, 3, 32, 64))
         self.assertEqual(seen[0][0, :, 0, 0].tolist(), [1, -1, -1])
 
+    def test_prepare_mps_text_routes_to_fast_encoder(self):
+        features = torch.arange(3 * 5120).reshape(3, 5120).bfloat16()
+        with (
+            patch.object(torch.backends.mps, "is_available", return_value=True),
+            patch.object(bridge, "encode_text_fast", return_value=features) as fast_enc,
+        ):
+            self.assertEqual(bridge.main(self.prepare_args("--mps-text")), 0)
+        fast_enc.assert_called_once()
+        self.assertEqual(fast_enc.call_args.args[1], self.models / "text_encoder")
+        self.assertEqual(fast_enc.call_args.args[2], "a small test")
+        self.assertEqual(fast_enc.call_args.args[3], "mps")
+
+    def test_prepare_refiner_and_combined_pass(self):
+        prompt = self.root / "prompt.txt"
+        prompt.write_text("  a small test  \n", encoding="utf-8")
+        ref_out = self.root / "refiner.safetensors"
+        fake_encoded = {
+            "base": torch.ones(4, 5120, dtype=torch.bfloat16),
+            "pos": torch.ones(3, 5120, dtype=torch.bfloat16) * 2,
+            "neg": torch.ones(5, 5120, dtype=torch.bfloat16) * 3,
+        }
+        with (
+            patch.object(torch.backends.mps, "is_available", return_value=True),
+            patch.object(
+                bridge, "encode_refiner_texts", return_value=fake_encoded
+            ) as enc,
+        ):
+            self.assertEqual(
+                bridge.main(
+                    self.prepare_args("--mps-text", "--refiner-out", str(ref_out))
+                ),
+                0,
+            )
+        enc.assert_called_once()
+        self.assertTrue(enc.call_args.kwargs["include_base"])
+        self.assertTrue(enc.call_args.kwargs["include_neg"])
+        self.assertEqual(load_file(ref_out)["pos"].shape, (3, 5120))
+        self.assertEqual(load_file(ref_out)["neg"].shape, (5, 5120))
+        self.assertEqual(
+            load_file(self.root / "cond.safetensors")["text"].shape, (4, 5120)
+        )
+
+        ref_only = self.root / "refiner-only.safetensors"
+        with patch.object(
+            bridge,
+            "encode_refiner_texts",
+            return_value={"pos": torch.ones(2, 5120, dtype=torch.bfloat16)},
+        ) as enc2:
+            self.assertEqual(
+                bridge.main(
+                    [
+                        "prepare-refiner",
+                        "--backend",
+                        BACKEND,
+                        "--models",
+                        str(self.models),
+                        "--prompt-file",
+                        str(prompt),
+                        "--no-neg",
+                        "--out",
+                        str(ref_only),
+                    ]
+                ),
+                0,
+            )
+        self.assertFalse(enc2.call_args.kwargs["include_neg"])
+        self.assertEqual(sorted(load_file(ref_only)), ["pos"])
+
+    def test_refiner_normalises_json_and_only_splits_cjk_after_base_tokens(self):
+        from types import SimpleNamespace
+        from tokenizers import Tokenizer, models, pre_tokenizers
+
+        tokenizer = Tokenizer(models.WordLevel({"[UNK]": 0}))
+        tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        sample = "cat 猫です"
+
+        def tokens():
+            return [
+                token for token, _ in tokenizer.pre_tokenizer.pre_tokenize_str(sample)
+            ]
+
+        self.assertEqual(tokens(), ["cat", "猫です"])
+        compact = bridge.preview_tokenizer(SimpleNamespace(backend_tokenizer=tokenizer))
+        self.assertEqual(tokens(), ["cat", "猫", "で", "す"])
+        self.assertEqual(bridge.normalise_preview(sample, compact), sample)
+        value = '{"global_layer":{"description":"a quiet pond","context":"rain"}}'
+        rendered = bridge.normalise_preview(value, compact)
+        self.assertIn("context: rain", rendered)
+        self.assertIn("a quiet pond", rendered)
+        self.assertNotIn("global_layer", rendered)
+        for plain in ('{"label":"x"}', '["雨"]', '"test"', "1", "true", "{broken"):
+            self.assertEqual(bridge.normalise_preview(plain, compact), plain)
+
+    def test_quantised_readers_do_not_take_the_bf16_shortcut(self):
+        import transformers
+
+        text = bridge.backend_module(BACKEND, "text")
+
+        class Quantised(text._Weights):
+            def __init__(self):
+                pass
+
+        with (
+            patch.object(
+                transformers.Qwen3_5TextConfig, "from_pretrained", return_value=object()
+            ),
+            patch.object(text, "_reader", return_value=Quantised()),
+        ):
+            self.assertIsNone(
+                bridge._encode_sequences_fast(text, self.models, [], "cpu")
+            )
+            with self.assertRaisesRegex(ValueError, "BF16"):
+                bridge._encode_sequences_fast(text, self.models, [], "cpu", metal=True)
+
+    def test_metal_projections_leave_the_other_text_operations_on_cpu(self):
+        features = torch.ones(1, 5120, dtype=torch.bfloat16)
+        with (
+            patch.object(torch.backends.mps, "is_available", return_value=True),
+            patch.object(bridge, "encode_text_fast", return_value=features) as encode,
+        ):
+            self.assertEqual(bridge.main(self.prepare_args("--metal-text")), 0)
+        self.assertEqual(encode.call_args.args[-1], "cpu")
+        self.assertTrue(encode.call_args.kwargs["metal"])
+
+    def test_empty_text_encoder_is_rejected_before_creating_a_worker_pool(self):
+        from types import SimpleNamespace
+
+        import transformers
+
+        text = bridge.backend_module(BACKEND, "text")
+        with (
+            patch.object(
+                transformers.Qwen3_5TextConfig,
+                "from_pretrained",
+                return_value=SimpleNamespace(num_hidden_layers=0),
+            ),
+            patch.object(text, "_reader", return_value=object.__new__(text._Weights)),
+            self.assertRaisesRegex(ValueError, "at least one layer"),
+        ):
+            bridge._encode_sequences_fast(text, self.models, [], "cpu")
+
+    def test_combined_prepare_stages_both_files_before_publication(self):
+        refiner = self.root / "refiner.safetensors"
+        features = {"pos": torch.ones(2, 5120), "base": torch.ones(3, 5120)}
+        with (
+            patch.object(bridge, "encode_refiner_texts", return_value=features),
+            patch(
+                "safetensors.torch.save_file", side_effect=[None, OSError("full")]
+            ) as save,
+            patch.object(bridge.os, "link") as link,
+        ):
+            self.assertEqual(
+                bridge.main(self.prepare_args("--refiner-out", str(refiner))), 1
+            )
+        self.assertEqual(save.call_count, 2)
+        link.assert_not_called()
+        self.assertFalse((self.root / "cond.safetensors").exists())
+        self.assertFalse(refiner.exists())
+
+    def test_existing_outputs_and_aliases_are_preserved(self):
+        out = self.root / "cond.safetensors"
+        out.write_bytes(b"keep")
+        with self.assertRaises(FileExistsError):
+            bridge._save_outputs(({"text": torch.zeros(1)}, out))
+        self.assertEqual(out.read_bytes(), b"keep")
+        out.unlink()
+        with patch.object(bridge, "encode_refiner_texts") as encode:
+            self.assertEqual(
+                bridge.main(self.prepare_args("--refiner-out", str(out))), 1
+            )
+            encode.assert_not_called()
+        self.assertFalse(out.exists())
+        symlink = self.root / "alias"
+        symlink.symlink_to(out)
+        with self.assertRaises(FileExistsError):
+            bridge._save_outputs(({"text": torch.zeros(1)}, symlink))
+        self.assertTrue(symlink.is_symlink())
+        self.assertFalse(out.exists())
+
+    def test_refiner_preserves_duration_and_uses_the_selected_audio_statistics(self):
+        stats_file = "audio_latent_stats.safetensors"
+        (self.models / "MAGI-2-INT4-ConvRot" / stats_file).unlink()
+        stats = touch(self.models / "MAGI-2-W4A8-ConvRot" / stats_file)
+        latents = self.root / "latents.safetensors"
+        save_file(
+            {"video": torch.zeros(48, 33, 2, 2), "audio": torch.zeros(224, 64)}, latents
+        )
+        frames = torch.arange(130).reshape(130, 1, 1, 1)
+        media = bridge.backend_module(BACKEND, "media")
+
+        def decode(fps):
+            return bridge.main(
+                [
+                    "decode",
+                    "--backend",
+                    BACKEND,
+                    "--models",
+                    str(self.models),
+                    "--fps",
+                    str(fps),
+                    "--input",
+                    str(latents),
+                    "--out",
+                    str(self.root / "test.mp4"),
+                    "--audio-stats",
+                    str(stats),
+                    "--decimate-refiner",
+                ]
+            )
+
+        with (
+            patch.object(media, "decode_video", return_value=frames) as video,
+            patch.object(
+                media,
+                "decode_audio",
+                return_value={"waveform": torch.zeros(1, 2, 230000)},
+            ) as audio,
+            patch.object(bridge, "mux") as mux,
+        ):
+            self.assertEqual(decode(25), 1)
+            video.assert_not_called()
+            self.assertEqual(decode(12.5), 0)
+        self.assertEqual(audio.call_args.args[1], stats)
+        self.assertEqual(video.call_args.args[2], 25)
+        self.assertEqual(mux.call_args.args[-1], 12.5)
+        self.assertTrue(torch.equal(mux.call_args.args[1], frames[::2]))
+
     def test_failures_leave_no_output(self):
         (self.models / "text_encoder" / "tokenizer.json").unlink()
         self.assertEqual(bridge.main(self.prepare_args()), 1)
@@ -141,10 +414,11 @@ class BridgeTests(unittest.TestCase):
             patch.object(torch.backends.mps, "is_available", return_value=False),
             patch.object(bridge, "prepare") as encode,
         ):
-            self.assertEqual(
-                bridge.main(self.prepare_args("--require-decoder", "--mps-decode")),
-                1,
-            )
+            for option in ("--mps-decode", "--metal-decode"):
+                with self.subTest(option=option):
+                    self.assertEqual(
+                        bridge.main(self.prepare_args("--require-decoder", option)), 1
+                    )
         encode.assert_not_called()
         self.assertFalse((self.root / "cond.safetensors").exists())
 
@@ -182,6 +456,102 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(video.call_args.args[3], "mps")
         self.assertEqual(video.call_args.kwargs["tile_size"], 128)
         self.assertEqual(audio.call_args.args[3], "cpu")
+
+    def test_metal_decoder_rejects_unsupported_layers_before_compilation(self):
+        for layer in (
+            torch.nn.Conv3d(48, 12, 3, padding=1),
+            torch.nn.Conv2d(128, 128, 3, padding=1, groups=2),
+            torch.nn.Conv2d(64, 10, 3, padding=1),
+            torch.nn.Conv2d(64, 64, 3, padding=1, bias=False),
+            torch.nn.Conv2d(64, 64, 3, padding=1).half(),
+        ):
+            with self.subTest(layer=layer), self.assertRaises(ValueError):
+                turbo_metal.Convolution(layer, {}, "")
+
+    def test_metal_decoder_preserves_cpu_audio_and_uses_the_planned_tiles(self):
+        latents = self.root / "latents.safetensors"
+        video = torch.zeros((48, 2, 3, 4))
+        save_file({"audio": torch.zeros((3, 64)), "video": video}, latents)
+        media = bridge.backend_module(BACKEND, "media")
+        with (
+            patch.object(torch.backends.mps, "is_available", return_value=True),
+            patch.object(turbo_metal, "decode") as decode,
+            patch.object(media, "decode_audio") as audio,
+            patch.object(bridge, "mux"),
+        ):
+            args = [
+                "decode",
+                "--backend",
+                BACKEND,
+                "--models",
+                str(self.models),
+                "--fps",
+                "12.5",
+                "--input",
+                str(latents),
+                "--out",
+                str(self.root / "movie.mp4"),
+                "--tile-size",
+                "128",
+                "--metal-decode",
+            ]
+            self.assertEqual(bridge.main(args), 0)
+        self.assertTrue(torch.equal(decode.call_args.args[3], video))
+        self.assertEqual(decode.call_args.args[4:], (12.5, 128))
+        self.assertEqual(audio.call_args.args[3], "cpu")
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_turbo_matches_cpu_including_time_edges_and_partial_rows(self):
+        codec = bridge.backend_module(BACKEND, "turbo_vaed")
+        rng = torch.Generator().manual_seed(42)
+        with torch.inference_mode():
+            model = torch.nn.ModuleList(
+                [
+                    codec._Conv(64, 12),
+                    codec._Conv(128, 128),
+                    codec._Conv(128, 64, 1),
+                    codec._Conv(256, 512, (3, 1, 1)),
+                    torch.nn.Conv2d(128, 128, 3, padding=1),
+                ]
+            ).eval()
+            inputs = [
+                torch.randn((1, 64, 3, 17, 36), generator=rng),
+                torch.randn((1, 128, 1, 17, 11), generator=rng),
+                torch.randn((1, 128, 2, 16, 12), generator=rng),
+                torch.randn((1, 256, 3, 13, 9), generator=rng),
+                torch.randn((3, 128, 17, 11), generator=rng),
+            ]
+            expected = [m(x) for m, x in zip(model, inputs)]
+            turbo_metal.install(model, codec)
+            for m, x, ref in zip(model, inputs, expected):
+                self.assertIsInstance(m, turbo_metal.Convolution)
+                torch.testing.assert_close(m(x), ref, rtol=0, atol=0)
+                with self.assertRaises(ValueError):
+                    m(x.half())
+                with self.assertRaises(ValueError):
+                    m(x[:, :-1])
+
+    def test_turbo_rejects_different_spatial_resampling(self):
+        codec = bridge.backend_module(BACKEND, "turbo_vaed")
+        block = codec._Upsample(64, False)
+        block.resample[0] = torch.nn.Upsample(scale_factor=2, mode="bilinear")
+        with self.assertRaisesRegex(ValueError, "spatial upsampler"):
+            turbo_metal.install(block, codec)
+
+    @unittest.skipUnless(os.environ.get("MAGI2_TEST_METAL") == "1", "local M5 test")
+    def test_turbo_folds_only_exact_pixel_doubling_into_the_convolution(self):
+        codec = bridge.backend_module(BACKEND, "turbo_vaed")
+        rng = torch.Generator().manual_seed(123)
+        with torch.inference_mode():
+            for temporal, width in [(False, 1), (False, 11), (True, 16)]:
+                with self.subTest(temporal=temporal, width=width):
+                    block = codec._Upsample(64, temporal).eval()
+                    x = torch.randn((1, 64, 5, 7, width), generator=rng)
+                    expected = [block(x, first) for first in (True, False)]
+                    turbo_metal.install(block, codec)
+                    self.assertIsInstance(block.resample[0], torch.nn.Identity)
+                    for first, y in zip((True, False), expected):
+                        torch.testing.assert_close(block(x, first), y, rtol=0, atol=0)
 
     def test_decode_and_mux(self):
         class Windows:

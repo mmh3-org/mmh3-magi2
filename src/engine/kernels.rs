@@ -171,6 +171,21 @@ const FUSED_SWIGLU_CONVROT_SRC: &str = r#"
     *(device bfloat4*)(out + out_base + off1) = bfloat4(bfloat(v[4]), bfloat(v[5]), bfloat(v[6]), bfloat(v[7]));
 "#;
 
+const FUSED_INTERLEAVED_SWIGLU_SRC: &str = r#"
+    uint col4 = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
+    uint K = uint(pair_shape[1]) >> 1;
+    uint col = col4 * 4;
+    if (col >= K) return;
+    size_t in_off = size_t(row) * size_t(K * 2) + size_t(col * 2);
+    bfloat4 p0 = *(const device bfloat4*)(pair + in_off);
+    bfloat4 p1 = *(const device bfloat4*)(pair + in_off + 4);
+    float4 g = min(float4(p0.x, p0.z, p1.x, p1.z), float4(7.0f));
+    float4 l = clamp(float4(p0.y, p0.w, p1.y, p1.w), float4(-7.0f), float4(7.0f));
+    float4 a = g * (1.0f / (1.0f + metal::exp(-1.702f * g))) * (l + 1.0f);
+    *(device bfloat4*)(out + size_t(row) * size_t(K) + col) = bfloat4(bfloat(a.x), bfloat(a.y), bfloat(a.z), bfloat(a.w));
+"#;
+
 const ROUTE_TOP_EIGHT: &str = r#"
     const uint lane = thread_position_in_grid.x;
     const uint row = thread_position_in_grid.y;
@@ -1345,6 +1360,18 @@ thread_local! {
         },
     ).expect("fused_swiglu_convrot256 kernel");
 
+    static K_INTERLEAVED_SWIGLU: MetalKernel = MetalKernel::new(
+        "fused_interleaved_swiglu",
+        &["pair"],
+        &["out"],
+        FUSED_INTERLEAVED_SWIGLU_SRC,
+        MetalKernelOptions {
+            header: String::new(),
+            ensure_row_contiguous: true,
+            atomic_outputs: false,
+        },
+    ).expect("fused_interleaved_swiglu kernel");
+
     static K_ROUTE_TOP_EIGHT: MetalKernel = MetalKernel::new(
         "route_top_eight",
         &["logits", "bias"],
@@ -1605,6 +1632,38 @@ pub fn fused_swiglu_convrot(pair: &Array) -> Result<Array> {
             }],
             (32 * blocks, m, 1),
             (simd_tg_x(blocks), 1, 1),
+            MetalKernelApplyOptions::default(),
+        )
+    })?;
+    Ok(out[0].reshape(&orig)?)
+}
+
+pub fn fused_interleaved_swiglu(pair: &Array) -> Result<Array> {
+    ensure!(
+        pair.dtype() == Dtype::Bfloat16 && pair.ndim() == 2 && pair.shape().iter().all(|&x| x > 0),
+        "expected a non-empty BF16 SwiGLU matrix"
+    );
+    let mut orig = pair.shape().to_vec();
+    let k2 = *orig.last().unwrap();
+    let k = k2 / 2;
+    ensure!(
+        k2 % 8 == 0,
+        "fused_interleaved_swiglu needs 2*K multiple of 8"
+    );
+    *orig.last_mut().unwrap() = k;
+    let flat = pair.reshape(&[-1, k2])?;
+    let m = flat.shape()[0];
+    let cols4 = k / 4;
+    let tg_x = 256.min(cols4);
+    let out = K_INTERLEAVED_SWIGLU.with(|kernel| unsafe {
+        kernel.apply(
+            &[&flat],
+            &[MetalKernelOutput {
+                shape: vec![m, k],
+                dtype: Dtype::Bfloat16,
+            }],
+            (cols4, m, 1),
+            (tg_x, 1, 1),
             MetalKernelApplyOptions::default(),
         )
     })?;

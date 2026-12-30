@@ -6,6 +6,8 @@ mod layer;
 mod moe;
 #[allow(dead_code)]
 pub(crate) mod nibble;
+pub(crate) mod refiner;
+pub(crate) mod refiner_grid;
 mod routes;
 pub(crate) mod tiles;
 

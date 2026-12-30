@@ -1,5 +1,6 @@
 [default]
 locale = "en-gb"
+extend-ignore-re = ["(?s)# typos: off.*?# typos: on"]
 
 [default.extend-identifiers]
 Serialize = "Serialize"
@@ -7,3 +8,5 @@ skip_serializing_if = "skip_serializing_if"
 QuantizedMatmulOptions = "QuantizedMatmulOptions"
 quantized_matmul = "quantized_matmul"
 cargoArtifacts = "cargoArtifacts"
+modeling_qwen3_5 = "modeling_qwen3_5"
+synchronize = "synchronize"

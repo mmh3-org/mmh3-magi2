@@ -21,6 +21,7 @@ let
       ../src/engine/tiles.rs
       ../src/engine/nibble.rs
       ../src/engine/io_plan.rs
+      ../src/engine/refiner_grid.rs
     ];
   };
 in
@@ -63,11 +64,14 @@ runCommand "magi2-verify-routes"
       "ReadWorkers::take_slot" plan_readers fits_ram_budget can_skip_step \
       slot_exclusivity gpu_must_release_before_worker_rewrite pool_capacity bucket_rows \
       vector_tail_rows full_chunk_takes_matrix page_shift page_word_shift page_parts
+    verify_crate magi2_refiner_grid ${source}/refiner_grid.rs refiner_grid.json \
+      invert_permutation refiner_voxel_count
 
     jq -s '{
       routes: .[0]."verification-results",
       tiles: .[1]."verification-results",
       nibble: .[2]."verification-results",
-      io_plan: .[3]."verification-results"
-    }' routes.json tiles.json nibble.json io_plan.json > "$out"
+      io_plan: .[3]."verification-results",
+      refiner_grid: .[4]."verification-results"
+    }' routes.json tiles.json nibble.json io_plan.json refiner_grid.json > "$out"
   ''
