@@ -277,6 +277,64 @@ pub(crate) fn bucket_rows(n: usize, bucket: usize) -> usize {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const CONVROT_BUCKET: i32 = 512;
+
+/// Small windows keep their original height. Narrowing a padded MLX dimension must be lossless.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    requires n > 0,
+    ensures
+        n <= out,
+        (out as int) - (n as int) < CONVROT_BUCKET as int,
+        n < CONVROT_BUCKET ==> out == n,
+        n >= CONVROT_BUCKET && n <= i32::MAX - (CONVROT_BUCKET - 1) ==>
+            (out as int) % (CONVROT_BUCKET as int) == 0,
+))]
+pub(crate) fn convrot_rows(n: i32) -> i32 {
+    if n < CONVROT_BUCKET {
+        return n;
+    }
+    let padded = bucket_rows(n as usize, CONVROT_BUCKET as usize);
+    if padded > i32::MAX as usize {
+        n
+    } else {
+        padded as i32
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    // Every extra bfloat4 has exactly one writer in the last grid row.
+    proof fn convrot_padding(gate: bool, rows: int, padded: int, cell: int, lane: int, turn: int)
+        requires
+            0 < rows < padded <= i32::MAX as int,
+            padded - rows < CONVROT_BUCKET as int,
+            padded % (CONVROT_BUCKET as int) == 0,
+            rows * (if gate { 512int } else { 128int }) <= cell
+                < padded * (if gate { 512int } else { 128int }),
+            0 <= lane < (if gate { 4096int } else { 512int }),
+            0 <= turn,
+        ensures ({
+            let stride = if gate { 4096int } else { 512int };
+            let width = if gate { 512int } else { 128int };
+            let offset = cell - rows * width;
+            &&& padded == ((rows + 511) / 512) * 512
+            &&& 0 <= offset % stride < stride
+            &&& 0 <= offset / stride < 128
+            &&& rows * width + offset % stride + (offset / stride) * stride == cell
+            &&& (rows * width + lane + turn * stride == cell
+                ==> lane == offset % stride && turn == offset / stride)
+            &&& cell + stride < u64::MAX as int
+        }),
+    {
+        if gate {
+            assert(0 <= cell - rows * 512 < 512 * 512);
+        } else {
+            assert(0 <= cell - rows * 128 < 512 * 128);
+        }
+    }
+}
+
 /// Maximum route rows per original contiguous group chunk.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_ROUTES: usize = 8192;
@@ -428,6 +486,24 @@ mod tests {
         assert!(!can_skip_step(8, 10, 220, 0));
         assert!(!can_skip_step(9, 10, 220, 0));
         assert!(!can_skip_step(2, 10, 0, 0));
+    }
+
+    #[test]
+    fn convrot_padding_respects_mlx_heights() {
+        for (n, want) in [
+            (1, 1),
+            (511, 511),
+            (512, 512),
+            (513, 1024),
+            (1023, 1024),
+            (1024, 1024),
+            (8193, 8704),
+            (i32::MAX - 512, i32::MAX - 511),
+            (i32::MAX - 511, i32::MAX - 511),
+            (i32::MAX, i32::MAX),
+        ] {
+            assert_eq!(super::convrot_rows(n), want);
+        }
     }
 
     #[test]

@@ -62,8 +62,34 @@ fn compare(
     Ok(relative)
 }
 
+fn check_bf16_bits(key: &str, actual: &Array, reference: &Array) -> Result<()> {
+    ensure!(
+        actual.dtype() == Dtype::Bfloat16 && reference.dtype() == Dtype::Bfloat16,
+        "{key} expected BF16"
+    );
+    ensure!(
+        actual.size() == reference.size() && actual.shape().last() == reference.shape().last(),
+        "{key} shape mismatch"
+    );
+    let a = actual.view::<u16>()?.contiguous()?;
+    let b = reference.view::<u16>()?.contiguous()?;
+    let mismatches = a
+        .try_as_slice::<u16>()?
+        .iter()
+        .zip(b.try_as_slice::<u16>()?)
+        .filter(|(x, y)| x != y)
+        .count();
+    ensure!(
+        mismatches == 0,
+        "{key} differs at {mismatches} of {} BF16 values",
+        a.size()
+    );
+    Ok(())
+}
+
 fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
     use engine::int4::{Rotation, swiglu};
+    use mlx_rs::ops::indexing::IndexOp;
     let rotation = Rotation::new()?;
     let x = rotation.apply(x)?;
     use crate::model::Encoding;
@@ -78,9 +104,11 @@ fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
     let tables = codebook.then(|| weights.expert_tables()).transpose()?;
     // One and two tiles put the tile list in MLX's constant address space.
     let counts: &[u32] = if codebook {
-        &[1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 65, 145]
+        &[
+            1, 2, 7, 8, 15, 16, 17, 31, 32, 33, 65, 145, 511, 512, 513, 1023, 1024, 1025,
+        ]
     } else {
-        &[17, 32, 33, 65, 145]
+        &[17, 32, 33, 65, 145, 511, 512, 513, 1023, 1024, 1025]
     };
     for &count in counts {
         let tokens: Vec<u32> = (0..count).map(|r| (r * 7 + 3) % 17).collect();
@@ -102,24 +130,25 @@ fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
                 reference = swiglu(&reference)?;
             }
             actual = engine::kernels::convrot_expert(&actual, book, packed, &tiles, &rows, gate)?;
-            let a = actual.as_type::<f32>()?.contiguous()?;
-            let b = reference.as_type::<f32>()?.contiguous()?;
-            let a = a.try_as_slice::<f32>()?;
-            let b = b.try_as_slice::<f32>()?;
-            ensure!(a.len() == b.len(), "{key} shape mismatch");
-            let mismatches = a
-                .iter()
-                .zip(b)
-                .filter(|(x, y)| x.to_bits() != y.to_bits())
-                .count();
-            ensure!(
-                mismatches == 0,
-                "{key} differs at {mismatches} of {} BF16 values",
-                a.len()
-            );
+            let live = count as i32;
+            let expected = if gate {
+                engine::io_plan::convrot_rows(live)
+            } else {
+                live
+            };
+            ensure!(actual.shape()[0] == expected, "{key} output height");
+            if expected > live {
+                let tail = actual.index(live..).view::<u16>()?.contiguous()?;
+                ensure!(
+                    tail.try_as_slice::<u16>()?.iter().all(|v| *v == 0),
+                    "{key} non-zero padding"
+                );
+            }
+            check_bf16_bits(key, &actual.index(..live), &reference)?;
             if gate {
                 reference = rotation.apply(&reference)?;
                 actual = rotation.apply(&actual)?;
+                check_bf16_bits("rotated gate", &actual.index(..live), &reference)?;
             }
         }
     }

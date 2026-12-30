@@ -902,6 +902,15 @@ const MPP_CONVROT_EXPERT_SRC: &str = r#"
     constexpr int WIDTH = GATE ? 16 : 32;
     const int col = int(threadgroup_position_in_grid.x) * WIDTH * 2
                   + int(thread_position_in_threadgroup.x >> 5) * WIDTH;
+    // A final grid row initialises the extra storage before ConvRot reads it.
+    if (threadgroup_position_in_grid.y == uint(tiles_shape[0])) {
+        const size_t rows = size_t(tokens_shape[0]);
+        const size_t padded = ((rows + BUCKET - 1) / BUCKET) * BUCKET;
+        const size_t first = rows * (OUT / 4) + thread_position_in_grid.x;
+        for (size_t i = first; i < padded * (OUT / 4); i += N)
+            ((device bfloat4*)out)[i] = bfloat4(0);
+        return;
+    }
     // MLX places inputs smaller than eight elements in constant memory.
     const uint index = threadgroup_position_in_grid.y * 3;
     const uint begin = tiles[index + 1], end = tiles[index + 2];
@@ -2156,12 +2165,16 @@ pub(crate) fn convrot_expert(
     gate: bool,
 ) -> Result<Array> {
     let (k, n) = if gate { (512, 4096) } else { (2048, 512) };
-    let rows = tokens.size() as i32;
+    use super::io_plan::{CONVROT_BUCKET, convrot_rows};
+    use mlx_rs::ops::indexing::IndexOp;
+    let rows = i32::try_from(tokens.size())?;
+    ensure!(rows > 0, "empty MAGI-2 ConvRot window");
+    let padded = convrot_rows(rows);
     ensure!(
         input.ndim() == 2
             && input.shape()[1] == k
             && input.dtype() == Dtype::Bfloat16
-            && (gate || input.shape()[0] == rows)
+            && (gate || input.shape()[0] == padded)
             && bank.codes.ndim() == 3
             && bank.codes.shape()[1..] == [n, k / 8]
             && bank.scales.shape() == &bank.codes.shape()[..2]
@@ -2172,7 +2185,7 @@ pub(crate) fn convrot_expert(
             && tiles.dtype() == Dtype::Uint32
             && tokens.ndim() == 1
             && tokens.dtype() == Dtype::Uint32
-            && rows > 0,
+            && tiles.shape()[0] > 0,
         "invalid MAGI-2 ConvRot expert layout"
     );
     let levels = if let Some(book) = &codebook {
@@ -2194,6 +2207,9 @@ pub(crate) fn convrot_expert(
     } else {
         None
     };
+    let grid = tiles.shape()[0]
+        .checked_add(i32::from(padded > rows))
+        .context("too many ConvRot tiles")?;
     let out = K_MPP_CONVROT_EXPERT.with(|kernel| unsafe {
         kernel.apply(
             &[
@@ -2204,14 +2220,15 @@ pub(crate) fn convrot_expert(
                 tokens,
             ],
             &[MetalKernelOutput {
-                shape: vec![rows, if gate { n / 2 } else { n }],
+                shape: vec![padded, if gate { n / 2 } else { n }],
                 dtype: Dtype::Bfloat16,
             }],
-            (n, tiles.shape()[0], 1),
+            (n, grid, 1),
             (64, 1, 1),
             MetalKernelApplyOptions {
                 template_args: vec![
                     ("GATE".into(), TemplateArg::Bool(gate)),
+                    ("BUCKET".into(), TemplateArg::Int(CONVROT_BUCKET)),
                     ("CODEBOOK".into(), TemplateArg::Bool(codebook.is_some())),
                     ("ROWS".into(), TemplateArg::Int(CONVROT_TILE_ROWS as i32)),
                 ],
@@ -2219,7 +2236,13 @@ pub(crate) fn convrot_expert(
             },
         )
     })?;
-    Ok(out.into_iter().next().unwrap())
+    // Keep the padded height through the intervening rotation. Only live rows have routes.
+    let y = out.into_iter().next().unwrap();
+    Ok(if !gate && rows < padded {
+        y.index(..rows)
+    } else {
+        y
+    })
 }
 
 pub fn mpp_w4a8_blk_moe_down(

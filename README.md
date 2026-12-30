@@ -20,6 +20,12 @@ We tested an M5 Max with 128 GiB of unified memory and an internal SSD. The mini
 
 Active time includes work from launch to output for whole clips. The one-pass tests omit text encoding and decoding. The last three rows include the audio decoder and FFmpeg. They reuse the same saved latents and omit sampling. The Mac was shared. Times exclude time paused for other jobs, and runs made at different times can differ in cache state and memory pressure. These are individual observations. Equality is for the measured inputs and software versions.
 
+### Five-second run
+
+A separate run with a woman skipping rope took **40 min 39.565 s** from CLI launch to exit, including text encoding, audio and MP4 output. We used the signed checkpoint on the internal SSD, 896 × 512, 12.5 fps, seed 42, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`. There were no pauses. This run predates the expert buffer padding change.
+
+The clip has 65 frames (5.20 s) and 44.1 kHz stereo AAC. File timestamps put input preparation at about 24 s, sampling at 39 min 50 s and decoding through exit at 25 s. MLX peaked at 8.12 GiB during sampling. Fast jumps softened the eyes and the last three frames showed little movement.
+
 The older 17-minute result at 640 × 352 used a different workload with INT8 activations, ten steps, residual reuse and GPU video decoding. In a separate 896 × 512 comparison on the same seed those settings gave SSIM 0.8724 and PSNR 25.07 dB against the 16-step reference. Keep them off for fidelity comparisons.
 
 **Model terms** — Read the [MAGI Model Community License Agreement](licences/MAGI-2.txt), including its restrictions on commercial use, model training and acceptable use, and the [upstream notice](NOTICE) before using the model. Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. This is an independent implementation. No model weights are included.
@@ -133,7 +139,7 @@ We timed the 62-layer encoder with the same 330-token prompt, including its temp
 - The [mmh3](https://github.com/mmh3-org/mmh3) style CLI prepares the prompt with Qwen3.5-27B and optionally encodes the first frame with the Wan VAE. This process exits before sampling.
 - Rust runs 40 joint video and audio transformer layers. Attention uses 64 query heads, eight key/value heads, rotary positions and sink logits. Each routed layer selects eight out of 256 experts for each of 16 router heads.
 - The signed path reads expert windows into shared Metal buffers. Up to eight readers fill slots in parallel. The GPU consumes windows in order before the readers may reuse the slots. On macOS the sampler requests `F_NOCACHE` for streamed weights. The reader matches the file and buffer offsets within a 16 KiB page and reads partial pages separately. If a packed tensor begins between 32-bit words, it falls back to ordinary reads.
-- The BF16 expert kernel handles up to 32 rows per tile. It expands four signed INT4 codes per halfword, rounds the channel scale to BF16 and accumulates in FP32. It fuses the gated activation into the first projection. Small final batches that used MLX vector maths in the original ordering still take the vector path, even when a storage window cuts through one.
+- The BF16 expert kernel handles up to 32 rows per tile. It expands four signed INT4 codes per halfword, rounds the channel scale to BF16 and accumulates in FP32. It fuses the gated activation into the first projection. For matrix batches of at least 512 rows it rounds the output storage up to a multiple of 512 so MLX can reuse buffers across experts. A final row of threadgroups zeroes the extra cells. The second projection returns only live rows. Small final batches that used MLX vector maths in the original ordering still take the vector path, even when a storage window cuts through one.
 - The M5 kernels combine full attention with its output gate for 64 query heads of width 128 sharing eight key and value heads. They pack the keys and values once per layer into 32-row blocks shared by eight query heads. The two buffers together use 121 MiB for 30,955 tokens. Each block keeps the attention sinks, sums the denominator in groups of 16 keys and multiplies 32 values at a time. The result rounds to BF16 before the gate. When a routing head produces 16 output buffers, the mixer reads those buffers directly using the original restore indices.
 - The stream and gate projections use the pinned MLX FP32 reduction order. For each block of up to 2,048 rows they preserve the split along the input dimension and send a one-row remainder back to MLX. The kernels depend on the M5 SIMD matrix layout and on `MLX_ENABLE_TF32=0`, set by both Nix packages and the development shell.
 - Residual streams and rotary normalisation use FP32 intermediates. Row blocks limit temporary memory and attention spans the full sequence. The decoder runs Turbo-VAED and EAR VAE in a separate process. The Metal decoder reads the twofold nearest-neighbour upsample directly inside the spatial convolution. It preserves the CPU order of FP32 multiply-adds. FFmpeg writes H.264 and stereo AAC.
@@ -155,14 +161,14 @@ For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-Con
 nix build .#verify-routes --no-link
 ```
 
-The optional Nix target verified 112 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
+The optional Nix target verified 115 obligations across five Rust modules with zero errors. It uses `--no-cheating` and checks each entire crate. No weights or GPU are required. Ordinary Rust builds omit the proof code.
 
 | Module | Verified | Properties |
 | --- | ---: | --- |
 | [routes](src/engine/routes.rs) | 29 | Both routing plans preserve every row and its restore index regardless of batch size. |
 | [tiles](src/engine/tiles.rs) | 45 | Expert tiles cover every row once. The dense kernel's band permutation is a bijection. The packed attention layout covers each 32 × 128 block exactly once. Each group of four query heads reads from the same key/value head and stays within the padded buffers. The projection sizes meet the split conditions and the four comparisons recover the original buffer and row from ordered offsets. |
 | [nibble](src/engine/nibble.rs) | 12 | For every 32-bit word and all eight positions, both the signed byte shifts and the four-lane halfword unpack agree with affine decoding. Each validated E4M3 scale and unsigned nibble select the intended row and column inside the codebook. |
-| [io_plan](src/engine/io_plan.rs) | 21 | File and buffer page offsets, word alignment, read boundaries, reader capacity, slot ownership states, RAM budget arithmetic, cache boundaries, row rounding and the final projection chunk follow their specifications. |
+| [io_plan](src/engine/io_plan.rs) | 24 | File and buffer page offsets, word alignment, read boundaries, reader capacity, slot ownership states, RAM budget arithmetic, cache boundaries, row rounding and the final projection chunk follow their specifications. Each four-value padding cell maps to exactly one writer. |
 | [refiner_grid](src/engine/refiner_grid.rs) | 5 | Checked voxel counts respect the size limit and a successful inverse restores the input permutation. |
 
 The expert projection rule assumes the pinned MLX implementation and at most 256 experts per head. For example, a full chunk of 8,192 rows takes the matrix path. A short final chunk can take a vector path with different rounding. The proof checks the selection arithmetic. The behaviour of actual worker threads, GPU execution, floating-point results and video quality require separate tests.
