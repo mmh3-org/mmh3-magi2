@@ -22,9 +22,16 @@ Active time includes work from launch to output for whole clips. The one-pass te
 
 ### Five-second run
 
-A separate run with a woman skipping rope took **40 min 39.565 s** from CLI launch to exit, including text encoding, audio and MP4 output. We used the signed checkpoint on the internal SSD, 896 × 512, 12.5 fps, seed 42, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`. There were no pauses. This run predates the expert buffer padding change.
+Generating a clip of a woman skipping rope took **34 min 42.928 s** on `c1e37ea`, from CLI launch to exit. We requested five seconds at 896 × 512 and 12.5 fps. The output contains 65 frames (5.20 s) and 44.1 kHz stereo AAC. Both runs used the same [`jumprope_jp` prompt](https://github.com/hibalos/magi2-single-gpu-bench/blob/53767173c17e93c2914e68997866d469deec9310/prompts/benchmark_prompts.json), seed 42, signed INT4 weights on the internal SSD, BF16 activations, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`.
 
-The clip has 65 frames (5.20 s) and 44.1 kHz stereo AAC. File timestamps put input preparation at about 24 s, sampling at 39 min 50 s and decoding through exit at 25 s. MLX peaked at 8.12 GiB during sampling. Fast jumps softened the eyes and the last three frames showed little movement.
+| Uninterrupted run | Input preparation | Sampling | Decoding through exit | Total |
+| --- | ---: | ---: | ---: | ---: |
+| Before expert buffer reuse and attention sharing | 24.2 s | 39 min 49.9 s | 25.4 s | 40 min 39.565 s |
+| With both changes | 18.4 s | 33 min 58.2 s | 26.3 s | 34 min 42.928 s |
+
+The totals exclude time waiting to launch. File timestamps give approximate stage times. Both runs peaked at 8.12 GiB of MLX allocations during sampling. The prompt embeddings, video and audio latents and MP4 files were byte-identical. Fast jumps softened the eyes and the last three frames showed little movement.
+
+The two totals alone cannot isolate the effect of the code changes. We ran the same prepared input through 40 layers with each build twice, reversing the order for the second pair. The earlier build took 124.706 s and 134.683 s. The newer build took 126.145 s and 132.584 s. The mean difference was only 0.33 s and the faster build changed with the order. All four output files matched.
 
 The older 17-minute result at 640 × 352 used a different workload with INT8 activations, ten steps, residual reuse and GPU video decoding. In a separate 896 × 512 comparison on the same seed those settings gave SSIM 0.8724 and PSNR 25.07 dB against the 16-step reference. Keep them off for fidelity comparisons.
 
