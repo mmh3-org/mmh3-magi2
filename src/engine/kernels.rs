@@ -2476,7 +2476,7 @@ mod tests {
     #[ignore = "uses the local Metal device"]
     fn gated_attention_matches_full_and_partial_key_blocks() -> Result<()> {
         let sinks = fixture(&[64], 413).as_dtype(Dtype::Bfloat16)?;
-        for rows in (9..=96).chain([127, 128, 129, 267, 515, 1025]) {
+        for rows in (9..=96).chain([127, 128, 129, 267, 515, 1023, 1024, 1025]) {
             let q = fixture(&[1, 64, rows, 128], 7).as_dtype(Dtype::Bfloat16)?;
             let k = fixture(&[1, 8, rows, 128], 31).as_dtype(Dtype::Bfloat16)?;
             let v = fixture(&[1, rows, 8, 128], 79)

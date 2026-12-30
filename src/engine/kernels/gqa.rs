@@ -19,13 +19,13 @@ inline vec<bfloat, 8> rows_pair(const device bfloat* p, uint lo, uint hi) {
     }
     return result;
 }
-inline vec<bfloat, 8> packed_fragment(const device bfloat* row) {
-    return as_type<vec<bfloat, 8>>(*(const device uint4*)row);
+inline vec<bfloat, 8> packed_fragment(const threadgroup bfloat* row) {
+    return as_type<vec<bfloat, 8>>(*(const threadgroup uint4*)row);
 }
 template <bool TAIL>
 inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
-                         const device bfloat* key,
-                         const device bfloat* value,
+                         const threadgroup bfloat* key,
+                         const threadgroup bfloat* value,
                          uint start,
                          uint count,
                          short2 at,
@@ -38,8 +38,8 @@ inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
     vec<float, 8> scores[2] = {vec<float, 8>(0), vec<float, 8>(0)};
     _Pragma("clang loop unroll(full)")
     for (short d = 0; d < 8; ++d) {
-        auto a = packed_fragment(key + start * 128 + d * 256);
-        auto b = packed_fragment(key + start * 128 + d * 256 + 2048);
+        auto a = packed_fragment(key + d * 256);
+        auto b = packed_fragment(key + d * 256 + 2048);
         mul_frag<true, bfloat, bfloat, float>(scores[0], scores[1], query[d], a, b);
     }
     float2 next = hi;
@@ -112,7 +112,7 @@ inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
             }
             _Pragma("clang loop unroll(full)")
             for (short n = 0; n < 2; ++n) {
-                auto v = packed_fragment(value + start * 128 + (d + n) * 256 + j * 2048);
+                auto v = packed_fragment(value + (d + n) * 256 + j * 2048);
                 _Pragma("clang loop unroll(full)")
                 for (short i = 0; i < 8; ++i)
                     right[j * 16 + n * 8 + i] = v[i];
@@ -130,16 +130,15 @@ inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
 "#;
 const GQA_CORE: &str = r#"
     const uint group = thread_position_in_threadgroup.x >> 5;
-    // The four SIMD groups share the same key/value head and tile addresses.
-    const uint head = threadgroup_position_in_grid.z * 4 + group;
-    const uint base = threadgroup_position_in_grid.y * 16;
+    const uint head = threadgroup_position_in_grid.z;
+    // All four groups participate in every barrier, including groups beyond the last query.
+    const uint base = threadgroup_position_in_grid.y * 64 + group * 16;
     const short2 at = frag_coord(thread_position_in_threadgroup.x & 31);
     const uint count = q_shape[2];
     const uint stride = count * 128;
     const uint padded = (count + 31u) & ~31u;
-    const uint offset = (head / 8) * padded * 128 + (thread_position_in_threadgroup.x & 31) * 8;
-    const device bfloat* key = k + offset;
-    const device bfloat* value = v + offset;
+    const uint offset = (head / 8) * padded * 128;
+    const uint lane = thread_position_in_threadgroup.x & 31;
     const device bfloat* rows = q + head * stride;
     const uint qlo = min(base + uint(at.y), count - 1) * 128 + at.x;
     const uint qhi = min(base + uint(at.y + 8), count - 1) * 128 + at.x;
@@ -152,11 +151,25 @@ const GQA_CORE: &str = r#"
     }
     float2 hi = float2(float(sinks[head]) * 1.44269504089f);
     float2 mass = float2(1.0f);
-    const uint end = count & ~31u;
-    for (uint start = 0; start < end; start += 32)
-        attend_block<false>(query, key, value, start, count, at, hi, mass, acc);
-    if (end < count)
-        attend_block<true>(query, key, value, end, count, at, hi, mass, acc);
+    threadgroup uint4 tile[1024];
+    for (uint start = 0; start < count; start += 32) {
+        const uint block = offset + start * 128;
+        // All four groups must finish reading the previous tile before any lane replaces it.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        _Pragma("clang loop unroll(full)")
+        for (uint pass = 0; pass < 4; ++pass) {
+            const uint i = pass * 128 + thread_position_in_threadgroup.x;
+            tile[i] = ((const device uint4*)(k + block))[i];
+            tile[512 + i] = ((const device uint4*)(v + block))[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const threadgroup bfloat* key = (const threadgroup bfloat*)(tile + lane);
+        const threadgroup bfloat* value = (const threadgroup bfloat*)(tile + 512 + lane);
+        if (start + 32 <= count)
+            attend_block<false>(query, key, value, start, count, at, hi, mass, acc);
+        else
+            attend_block<true>(query, key, value, start, count, at, hi, mass, acc);
+    }
     const float2 inverse = 1.0f / mass;
     _Pragma("clang loop unroll(full)")
     for (short r = 0; r < 2; ++r) {
@@ -269,7 +282,7 @@ pub(in crate::engine) fn full_gqa(
                 shape: vec![t, 8192],
                 dtype: Dtype::Bfloat16,
             }],
-            (128, (t + 15) / 16, 16),
+            (128, (t + 63) / 64, 64),
             (128, 1, 1),
             MetalKernelApplyOptions::default(),
         )

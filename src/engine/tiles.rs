@@ -417,24 +417,57 @@ pub(crate) const fn attention_bank_elements(rows: i32) -> i32 {
 
 #[cfg(verus_keep_ghost)]
 verus! {
-    proof fn attention_head_group(z: int, group: int, padded: int, start: int, cell: int)
+    proof fn attention_head_group(head: int, padded: int, start: int, cell: int)
         requires
-            0 <= z < 16, 0 <= group < 4,
-            32 <= padded <= 524288, 0 <= start <= padded - 32,
-            0 <= cell < 4096,
+            0 <= head < 64, 32 <= padded <= 524288,
+            0 <= start <= padded - 32, 0 <= cell < 4096,
         ensures ({
-            let head = z * 4 + group;
             let offset = (head / 8) * padded * 128 + start * 128 + cell;
-            &&& 0 <= head < 64
-            &&& head / 8 == z / 2
+            &&& 0 <= head / 8 < 8
             &&& 0 <= offset < padded * 1024 <= 536870912
         }),
     {
-        let head = z * 4 + group;
         assert(0 <= head / 8 <= 7);
         assert(0 <= (head / 8) * padded <= 7 * padded) by (nonlinear_arith)
             requires 0 <= head / 8 <= 7, 32 <= padded;
     }
+
+    proof fn attention_query_tile(rows: int, row: int, tile: int, group: int, local: int)
+        requires
+            1 <= rows <= MAX_ATTENTION_ROWS as int, 0 <= row < rows,
+            0 <= tile < (rows + 63) / 64, 0 <= group < 4, 0 <= local < 16,
+        ensures
+            0 <= row / 64 < (rows + 63) / 64,
+            0 <= row / 16 % 4 < 4,
+            0 <= row % 16 < 16,
+            row / 64 * 64 + row / 16 % 4 * 16 + row % 16 == row,
+            (tile * 64 + group * 16 + local == row)
+                <==> (tile == row / 64 && group == row / 16 % 4 && local == row % 16),
+            tile * 64 + group * 16 + local < 524288,
+            row * 8192 + 8191 <= u32::MAX as int,
+    {}
+
+    // Each packed uint4 has one writer among 128 threads, even in the masked block.
+    proof fn attention_shared_fragment(
+        half: int, d: int, lane: int, component: int, thread_id: int, pass: int,
+    )
+        requires
+            0 <= half < 2, 0 <= d < 8, 0 <= lane < 32, 0 <= component < 8,
+            0 <= thread_id < 128, 0 <= pass < 4,
+        ensures ({
+            let cell = half * 2048 + d * 256 + lane * 8 + component;
+            let fragment = cell / 8;
+            &&& 0 <= cell < 4096
+            &&& fragment == half * 256 + d * 32 + lane
+            &&& cell % 8 == component
+            &&& 0 <= fragment < 512 <= 512 + fragment < 1024
+            &&& 0 <= fragment / 128 < 4
+            &&& 0 <= fragment % 128 < 128
+            &&& fragment / 128 * 128 + fragment % 128 == fragment
+            &&& ((pass * 128 + thread_id == fragment)
+                <==> (pass == fragment / 128 && thread_id == fragment % 128))
+        }),
+    {}
 
     #[verifier::bit_vector]
     proof fn attention_reads_the_written_cell(index: u32)
