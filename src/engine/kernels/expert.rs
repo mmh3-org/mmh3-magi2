@@ -306,18 +306,29 @@ const BODY: &str = r#"
             gate[m][0] = vec<float, 8>(0);
             gate[m][1] = vec<float, 8>(0);
         }
-        _Pragma("clang loop unroll_count(2)")
-        for (uint k = 0; k < 512; k += 16) {
-            vec<bfloat, 8> right[2];
-            weight_pair<CODEBOOK, 512, 2048>(wu, row, k + at.x, scale, right);
-            _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
-                vec<bfloat, 8> left;
-                _Pragma("clang loop unroll(full)") for (ushort r = 0; r < 2; ++r) {
-                    const bfloat4 value = *(const device bfloat4*)(input[2 * m + r] + k);
-                    _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j)
-                        left[4 * r + j] = value[j];
+        _Pragma("clang loop unroll(disable)")
+        for (uint base = 0; base < 512; base += 32) {
+            ushort4 packed[2];
+            if constexpr (!CODEBOOK) {
+                _Pragma("clang loop unroll(full)") for (ushort s = 0; s < 2; ++s)
+                    packed[s] = expert_words<512, 2048>(wu, row, base + 16 * s + at.x);
+            }
+            _Pragma("clang loop unroll(full)") for (ushort s = 0; s < 2; ++s) {
+                const uint k = base + 16 * s;
+                vec<bfloat, 8> right[2];
+                if constexpr (CODEBOOK)
+                    weight_pair<true, 512, 2048>(wu, row, k + at.x, scale, right);
+                else
+                    expand_words(packed[s], scale, right);
+                _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
+                    vec<bfloat, 8> left;
+                    _Pragma("clang loop unroll(full)") for (ushort r = 0; r < 2; ++r) {
+                        const bfloat4 value = *(const device bfloat4*)(input[2 * m + r] + k);
+                        _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j)
+                            left[4 * r + j] = value[j];
+                    }
+                    mul_frag<true, bfloat, bfloat, float>(gate[m][0], gate[m][1], left, right[0], right[1]);
                 }
-                mul_frag<true, bfloat, bfloat, float>(gate[m][0], gate[m][1], left, right[0], right[1]);
             }
         }
         _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
@@ -345,13 +356,24 @@ const BODY: &str = r#"
         // No group may start the next band while a neighbour still reads the activations.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if constexpr (ROTATED) continue;
-        _Pragma("clang loop unroll_count(2)")
-        for (uint k = 0; k < 256; k += 16) {
-            vec<bfloat, 8> right[2];
-            weight_pair<CODEBOOK, 2048, 16>(wd, down_row, band + k + at.x, down_scale, right);
-            _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
-                const auto left = as_type<vec<bfloat, 8>>(rotated[fragment_index(k / 16, m, lane, 2)]);
-                mul_frag<true, bfloat, bfloat, float>(down[m][0], down[m][1], left, right[0], right[1]);
+        _Pragma("clang loop unroll(disable)")
+        for (uint base = 0; base < 256; base += 32) {
+            ushort4 packed[2];
+            if constexpr (!CODEBOOK) {
+                _Pragma("clang loop unroll(full)") for (ushort s = 0; s < 2; ++s)
+                    packed[s] = expert_words<2048, 16>(wd, down_row, band + base + 16 * s + at.x);
+            }
+            _Pragma("clang loop unroll(full)") for (ushort s = 0; s < 2; ++s) {
+                const uint k = base + 16 * s;
+                vec<bfloat, 8> right[2];
+                if constexpr (CODEBOOK)
+                    weight_pair<true, 2048, 16>(wd, down_row, band + k + at.x, down_scale, right);
+                else
+                    expand_words(packed[s], down_scale, right);
+                _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
+                    const auto left = as_type<vec<bfloat, 8>>(rotated[fragment_index(k / 16, m, lane, 2)]);
+                    mul_frag<true, bfloat, bfloat, float>(down[m][0], down[m][1], left, right[0], right[1]);
+                }
             }
         }
     }

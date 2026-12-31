@@ -642,6 +642,31 @@ verus! {
         }),
     {}
 
+    proof fn expert_weight_planes(
+        expert: int, group: int, band: int, x: int, y: int, first: int, slot: int, pair: int, half: int,
+    )
+        requires
+            0 <= expert < 256, 0 <= group < 16, 0 <= band < 8,
+            0 <= x < 16, x % 4 == 0, 0 <= y < 8,
+            0 <= first < 16, 0 <= slot < 2, 0 <= pair < 2, 0 <= half < 2,
+        ensures ({
+            let k = 32 * first + 16 * slot;
+            let up = expert * 4096 + band * 256 + group * 16 + y;
+            let down = expert * 512 + group * 32 + y;
+            let cold = band * 256 + k + x;
+            let up_word = (up * 512 + k + x) / 4 + pair * 262144 + half * 1024;
+            let down_word = (down * 2048 + cold) / 4 + pair * 8192 + half * 4096;
+            &&& k / 16 == 2 * first + slot
+            &&& k / 32 == first && k % 32 == 16 * slot
+            &&& 0 <= k + x <= 508
+            &&& 4 * up_word == (up + 2048 * pair + 8 * half) * 512 + k + x
+            &&& up_word / 524288 == expert && 0 <= up_word < 134217728
+            &&& first < 8 ==> cold / 256 == band && cold % 256 <= 252
+            &&& first < 8 ==> 4 * down_word == (down + 16 * pair + 8 * half) * 2048 + cold
+            &&& first < 8 ==> down_word / 262144 == expert && 0 <= down_word < 67108864
+        }),
+    {}
+
     proof fn expert_band_offsets(expert: int, group: int, band: int, step: int, lane: int)
         requires
             0 <= expert < 256, 0 <= group < 16, 0 <= band < 8,

@@ -61,9 +61,9 @@ runCommand "magi2-verify-routes"
       mlp_matrix_rows mlp_projection_tail mlp_modality_row mlp_column_slot mlp_grid_bounds mlp_rotated_columns \
       qkv_matrix_rows qkv_grid_threads qkv_single_partition qkv_tile_writer qkv_packed_cell qkv_head_offsets \
       attention_bank_elements attention_head_group attention_query_tile attention_shared_fragment attention_reads_the_written_cell attention_covers_the_block \
-      rotation_fragment_sign rotation_column_pair rotation_tile_writer rotation_tile_reader expert_band_offsets expert_down_writer rotation_column_layout
+      rotation_fragment_sign rotation_column_pair rotation_tile_writer rotation_tile_reader expert_weight_planes expert_band_offsets expert_down_writer rotation_column_layout
     verify_crate magi2_nibble ${source}/nibble.rs nibble.json \
-      direct_signed_nibble signed_nibble_matches_xor_affine halfword_nibble_matches_xor_affine
+      direct_signed_nibble signed_nibble_matches_xor_affine halfword_nibble_matches_xor_affine masked_byte_nibble
     verify_crate magi2_io_plan ${source}/io_plan.rs io_plan.json \
       "ReadWorkers::take_slot" plan_readers fits_ram_budget can_skip_step \
       slot_exclusivity gpu_must_release_before_worker_rewrite pool_capacity bucket_rows \

@@ -136,6 +136,34 @@ verus! {
                 whole == (((word ^ 0x8888_8888u32) >> ((idx * 4u8) as u32)) & 0x0fu32);
     }
 
+    proof fn masked_byte_nibble(word: u32, idx: u8)
+        requires idx < 8,
+        ensures ({
+            let half = (word >> (((idx >> 2u8) * 16u8) as u32)) as u16;
+            let byte = (half >> ((((idx & 3u8) >> 1u8) * 8u8) as u16)) as u8;
+            let top = if (idx & 1u8) == 0u8 { byte << 4u8 } else { byte };
+            let code = (top & 0xf0u8) as i8;
+            &&& -128 <= code as int <= 112
+            &&& code as int == 16 * xor_affine_nibble_spec(word, idx)
+        }),
+    {
+        signed_nibble_matches_xor_affine(word, idx);
+        let half = (word >> (((idx >> 2u8) * 16u8) as u32)) as u16;
+        let byte = (half >> ((((idx & 3u8) >> 1u8) * 8u8) as u16)) as u8;
+        let top = if (idx & 1u8) == 0u8 { byte << 4u8 } else { byte };
+        let code = (top & 0xf0u8) as i8;
+        let whole = ((word >> (((idx >> 1u8) * 8u8) as u32)) & 0xffu32) as u8;
+        assert(byte == whole) by (bit_vector)
+            requires
+                idx < 8u8,
+                half == (word >> (((idx >> 2u8) * 16u8) as u32)) as u16,
+                byte == (half >> ((((idx & 3u8) >> 1u8) * 8u8) as u16)) as u8,
+                whole == ((word >> (((idx >> 1u8) * 8u8) as u32)) & 0xffu32) as u8;
+        let direct = (top as i8) >> 4i8;
+        assert((code as i16) == mul(direct as i16, 16i16)) by (bit_vector)
+            requires code == (top & 0xf0u8) as i8, direct == (top as i8) >> 4i8;
+    }
+
     /// Bit-vector proof across all 2^32 words and all 8 nibble positions:
     /// direct two's-complement shift-unpack in Metal registers is bit-identical to
     /// XORing by `0x8888_8888` on CPU and subtracting 8 in MLX affine dequantization.

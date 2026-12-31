@@ -729,16 +729,18 @@ const FUSED_V_HEAD_F16_SRC: &str = r#"
 "#;
 
 const WEIGHT_PAIR: &str = r#"
+inline bfloat4 signed_values(ushort raw, float scale) {
+    const uchar4 bytes = as_type<uchar2>(raw).xxyy;
+    const char4 top = as_type<char4>((bytes << uchar4(4, 0, 4, 0)) & uchar4(0xf0));
+    return bfloat4(float4(half4(top) * 0.0625h) * scale);
+}
+
 template <bool Book, typename Weight>
 inline bfloat4 convrot_values(const device Weight* w, uint offset, float scale) {
-    float4 q;
-    if constexpr (Book) {
-        q = float4(((const device char4*)w)[offset / 4]);
-    } else {
-        const ushort raw = ((const device ushort*)w)[offset / 4];
-        q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
-    }
-    return bfloat4(q * scale);
+    if constexpr (Book)
+        return bfloat4(float4(((const device char4*)w)[offset / 4]) * scale);
+    else
+        return signed_values(((const device ushort*)w)[offset / 4], scale);
 }
 
 template <bool Book, uint Width, uint Stride, typename Weight>
@@ -762,6 +764,22 @@ inline void channel_scales(const device float* s, uint row, thread float (&scale
         scales[i] = Book ? scale : float(bfloat(scale));
     }
 }
+
+template <uint Width, uint Stride, typename Weight>
+inline ushort4 expert_words(const device Weight* w, uint row, uint col) {
+    const device ushort* p = (const device ushort*)w + (row * Width + col) / 4;
+    return ushort4(p[0], p[8 * Width / 4], p[Stride * Width / 4], p[(Stride + 8) * Width / 4]);
+}
+
+inline void expand_words(ushort4 words, const thread float (&scales)[4],
+                         thread vec<bfloat, 8> (&right)[2]) {
+    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 4; ++i) {
+        const bfloat4 value = signed_values(words[i], scales[i]);
+        _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j)
+            right[i / 2][4 * (i % 2) + j] = value[j];
+    }
+}
+
 "#;
 
 const MPP_HEADER: &str = r#"
@@ -2249,6 +2267,51 @@ mod tests {
             0
         );
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn signed_weights_preserve_all_codes_and_finite_bf16_scales() -> Result<()> {
+        // Sweep every packed halfword at unity, then every signed level at every finite
+        // BF16 scale. Dividing the scale first can flush tiny normal values to zero.
+        let words = Array::from_slice(&(0..=u16::MAX).collect::<Vec<_>>(), &[65536]);
+        let kernel = MetalKernel::new(
+            "magi2_check_signed_levels",
+            &["words"],
+            &["actual", "expected"],
+            r#"
+                const uint i = thread_position_in_grid.x;
+                const uint group = i >> 16;
+                const ushort bits = ushort(i);
+                const uint slot = group ? (group - 1) * 0x1111u : bits;
+                const float scale = !group || (bits & 0x7f80) == 0x7f80
+                    ? 1.0f : as_type<float>(uint(bits) << 16);
+                const ushort4 raw = ushort4(words[slot] ^ 0x8888);
+                const float4 levels = float4((raw >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
+                ((device bfloat4*)actual)[i] = convrot_values<false>(words, slot * 4, scale);
+                ((device bfloat4*)expected)[i] = bfloat4(levels * scale);
+            "#,
+            MetalKernelOptions {
+                header: WEIGHT_PAIR.into(),
+                ensure_row_contiguous: true,
+                atomic_outputs: false,
+            },
+        )?;
+        const ROWS: i32 = 17 * 65536;
+        let output = || MetalKernelOutput {
+            shape: vec![ROWS, 4],
+            dtype: Dtype::Bfloat16,
+        };
+        let result = unsafe {
+            kernel.apply(
+                &[&words],
+                &[output(), output()],
+                (ROWS, 1, 1),
+                (256, 1, 1),
+                MetalKernelApplyOptions::default(),
+            )
+        }?;
+        exact(&result[0], &result[1])
     }
 
     #[test]
