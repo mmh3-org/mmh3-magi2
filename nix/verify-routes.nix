@@ -61,7 +61,7 @@ runCommand "magi2-verify-routes"
       mlp_matrix_rows mlp_projection_tail mlp_modality_row mlp_column_slot mlp_grid_bounds mlp_rotated_columns \
       attention_output_rows attention_output_threads attention_output_partition attention_output_offsets \
       qkv_matrix_rows qkv_grid_threads qkv_single_partition qkv_tile_writer qkv_packed_cell qkv_head_offsets \
-      attention_bank_elements attention_head_group attention_query_tile attention_shared_fragment attention_reads_the_written_cell attention_covers_the_block \
+      attention_bank_elements attention_block_maximum attention_head_group attention_query_tile attention_shared_fragment attention_reads_the_written_cell attention_covers_the_block \
       rotation_fragment_sign rotation_column_pair rotation_lane_sign rotation_panel_signs rotation_accumulator_signs rotation_tile_writer rotation_tile_reader expert_weight_planes expert_band_offsets expert_down_writer rotation_column_layout
     verify_crate magi2_nibble ${source}/nibble.rs nibble.json \
       direct_signed_nibble signed_nibble_matches_xor_affine halfword_nibble_matches_xor_affine masked_byte_nibble

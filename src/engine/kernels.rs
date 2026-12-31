@@ -2757,6 +2757,54 @@ mod tests {
 
     #[test]
     #[ignore = "uses the local Metal device"]
+    fn attention_keeps_the_sink_when_negative_products_overflow() -> Result<()> {
+        let sinks = Array::from_slice(&[-1.0e38_f32; 64], &[64]).as_dtype(Dtype::Bfloat16)?;
+        // Adjacent finite BF16 values straddle overflow in the base-two conversion.
+        let boundary: [f32; 64] =
+            std::array::from_fn(|h| f32::from_bits([0xff31_0000, 0xff32_0000, 0xff7f_0000][h % 3]));
+        let extreme = Array::from_slice(&boundary, &[64]).as_dtype(Dtype::Bfloat16)?;
+        for rows in [32, 33, 64, 65] {
+            let heads = |n, x: f32| {
+                Array::from_slice(&vec![x; (n * rows * 128) as usize], &[1, n, rows, 128])
+                    .as_dtype(Dtype::Bfloat16)
+            };
+            let q = heads(64, 2.0_f32.powi(64))?;
+            let k = heads(8, -2.0_f32.powi(64))?;
+            let v = heads(8, 1.0)?;
+            let gates = Array::from_slice(&vec![1_f32; (rows * 64) as usize], &[rows, 64]);
+            let y = mlx_rs::fast::scaled_dot_product_attention(
+                &q,
+                &k,
+                &v,
+                128f32.sqrt().recip(),
+                None,
+                &sinks,
+            )?;
+            let expected = fused_attn_gate_transpose(&y, &gates)?;
+            let zeros = Array::from_slice(&vec![0_f32; (rows * 8192) as usize], &[rows, 8192])
+                .as_dtype(Dtype::Bfloat16)?;
+            exact(&expected, &zeros)?;
+            exact(&full_gqa(&q, &k, &v, &sinks, &gates)?, &expected)?;
+            // MLX itself can yield NaNs after sink conversion. With every key at
+            // negative infinity, the sink alone has positive mass and supplies no value.
+            exact(&full_gqa(&q, &k, &v, &extreme, &gates)?, &zeros)?;
+            if rows % 32 != 0 {
+                let mut keys = vec![-2.0_f32.powi(64); (8 * rows * 128) as usize];
+                for head in keys.chunks_exact_mut((rows * 128) as usize) {
+                    head[((rows - 1) * 128) as usize..].fill(0.0);
+                }
+                let last =
+                    Array::from_slice(&keys, &[1, 8, rows, 128]).as_dtype(Dtype::Bfloat16)?;
+                let ones = Array::from_slice(&vec![1_f32; (rows * 8192) as usize], &[rows, 8192])
+                    .as_dtype(Dtype::Bfloat16)?;
+                exact(&full_gqa(&q, &last, &v, &extreme, &gates)?, &ones)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
     fn attention_preserves_cancellation_across_key_halves() -> Result<()> {
         // Each pair of identical keys contributes nearly opposite values.
         // An alternative grouping of the FP32 products can change the BF16 result.

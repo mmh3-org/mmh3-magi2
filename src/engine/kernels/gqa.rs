@@ -56,7 +56,7 @@ inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
                     _Pragma("clang loop unroll(full)")
                     for (short i = 0; i < 4; ++i)
                         if (valid <= 16 * j + at.x + i)
-                            scores[j][4 * r + i] = -3.402823466e+38f;
+                            scores[j][4 * r + i] = -INFINITY;
                 }
                 top = max(top, max(max(scores[j][4 * r], scores[j][4 * r + 1]),
                                    max(scores[j][4 * r + 2], scores[j][4 * r + 3])));
@@ -65,18 +65,22 @@ inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
             next[r] = max(hi[r], max(top, simd_shuffle_xor(top, ushort(8))));
         }
     } else {
-        // Positive scaling preserves the maximum. Reducing the two rows together keeps
-        // both shuffle chains independent of the per-score multiplication.
-        float2 peak(-3.402823466e+38f);
+        // Apply the finite floor after scaling. If every dot product overflows to
+        // negative infinity, scaling the floor itself can erase the sink.
+        float2 peak;
         _Pragma("clang loop unroll(full)")
-        for (short j = 0; j < 2; ++j) {
+        for (short r = 0; r < 2; ++r) {
+            float2 parts;
             _Pragma("clang loop unroll(full)")
-            for (short i = 0; i < 4; ++i)
-                peak = max(peak, float2(scores[j][i], scores[j][i + 4]));
+            for (short j = 0; j < 2; ++j) {
+                parts[j] = max(max(scores[j][4 * r], scores[j][4 * r + 1]),
+                               max(scores[j][4 * r + 2], scores[j][4 * r + 3]));
+            }
+            peak[r] = max(parts.x, parts.y);
         }
         peak = max(peak, simd_shuffle_xor(peak, ushort(1)));
         peak = max(peak, simd_shuffle_xor(peak, ushort(8)));
-        next = max(hi, peak * scale);
+        next = max(hi, max(float2(-3.402823466e+38f), peak * scale));
         _Pragma("clang loop unroll(full)")
         for (short j = 0; j < 2; ++j) {
             _Pragma("clang loop unroll(full)")
@@ -170,7 +174,9 @@ const GQA_CORE: &str = r#"
         query[d] = rows_pair(rows + d * 16, qlo, qhi);
         acc[d] = vec<float, 8>(0);
     }
-    float2 hi = float2(float(sinks[head]) * 1.44269504089f);
+    // Conversion to base two can overflow even for a finite BF16 sink.
+    // Keep its unit mass when the first block contains only negative infinities.
+    float2 hi = float2(max(float(sinks[head]) * 1.44269504089f, -3.402823466e+38f));
     float2 mass = float2(1.0f);
     threadgroup uint4 tile[1024];
     for (uint start = 0; start < count; start += 32) {

@@ -594,6 +594,41 @@ pub(crate) const fn attention_bank_elements(rows: i32) -> i32 {
 
 #[cfg(verus_keep_ghost)]
 verus! {
+    spec fn score_distance(a: int, b: int) -> int {
+        if a < b { b - a } else { a - b }
+    }
+
+    // Positive scaling preserves the winner. Use common fixed-point units for
+    // exact and rounded scores, with a separate extreme rank for each infinity.
+    proof fn attention_block_maximum(
+        scaled: Seq<int>, rounded: Seq<int>, winner: int, floor: int, prior: int,
+    )
+        requires
+            scaled.len() == 32, rounded.len() == 32, 0 <= winner < 32,
+            forall|i: int| 0 <= i < 32 ==> {
+                let x = #[trigger] scaled[i];
+                let y = scaled[winner];
+                let a = rounded[i];
+                let b = rounded[winner];
+                &&& x <= y
+                &&& x == y ==> a == b
+                &&& score_distance(x, a) <= score_distance(x, b)
+                &&& score_distance(y, b) <= score_distance(y, a)
+            },
+        ensures ({
+            let top = if rounded[winner] > floor { rounded[winner] } else { floor };
+            let next = if top > prior { top } else { prior };
+            &&& next >= prior && next >= floor
+            &&& forall|i: int| 0 <= i < 32 ==> next >= rounded[i]
+            &&& next == prior || next == floor || next == rounded[winner]
+            &&& rounded[winner] < floor <= prior ==> next == prior
+        }),
+    {
+        assert forall|i: int| 0 <= i < 32 implies rounded[i] <= rounded[winner] by {
+            assert(scaled[i] <= scaled[winner]);
+        }
+    }
+
     proof fn attention_head_group(head: int, padded: int, start: int, cell: int)
         requires
             0 <= head < 64, 32 <= padded <= 524288,
