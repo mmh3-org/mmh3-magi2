@@ -87,9 +87,28 @@ fn check_bf16_bits(key: &str, actual: &Array, reference: &Array) -> Result<()> {
     Ok(())
 }
 
+fn check_expert_output(
+    key: &str,
+    actual: &Array,
+    reference: &Array,
+    live: i32,
+    padded: i32,
+) -> Result<()> {
+    use mlx_rs::ops::indexing::IndexOp;
+    ensure!(actual.shape()[0] == padded, "{key} output height");
+    if padded > live {
+        let tail = actual.index(live..).view::<u16>()?.contiguous()?;
+        ensure!(
+            tail.try_as_slice::<u16>()?.iter().all(|v| *v == 0),
+            "{key} non-zero padding"
+        );
+    }
+    check_bf16_bits(key, &actual.index(..live), reference)
+}
+
 fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
     use engine::int4::{Rotation, swiglu};
-    use mlx_rs::ops::indexing::IndexOp;
+    use engine::kernels::{ExpertProjection, ExpertWindow};
     let rotation = Rotation::new()?;
     let x = rotation.apply(x)?;
     use crate::model::Encoding;
@@ -102,6 +121,7 @@ fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
     let pool = engine::int4::RawSlotPool::verification(weights, encoding)?;
     let bank = pool.get(0);
     let tables = codebook.then(|| weights.expert_tables()).transpose()?;
+    let window = ExpertWindow::new(bank, tables.as_ref(), 1)?;
     // One and two tiles put the tile list in MLX's constant address space.
     let counts: &[u32] = if codebook {
         &[
@@ -121,36 +141,38 @@ fn check_exact_expert(weights: &Weights<'_>, x: &Array) -> Result<()> {
         let ids = Array::from_slice(&local, &[local.len() as i32]);
         let rows = Array::from_slice(&tokens, &[tokens.len() as i32]);
         let mut reference = x.take_axis(&rows, 0)?.expand_dims(1)?;
-        let mut actual = x.clone();
-        for (key, gate) in [("W_gate_up", true), ("W_down", false)] {
-            let packed = if gate { &bank.up } else { &bank.dn };
-            let book = bank.codebook(tables.as_ref(), 1, gate)?;
-            reference = weights.matrix(key, 0..1)?.forward(&reference, Some(&ids))?;
-            if gate {
-                reference = swiglu(&reference)?;
-            }
-            actual = engine::kernels::convrot_expert(&actual, book, packed, &tiles, &rows, gate)?;
-            let live = count as i32;
-            let expected = if gate {
-                engine::io_plan::convrot_rows(live)
-            } else {
-                live
-            };
-            ensure!(actual.shape()[0] == expected, "{key} output height");
-            if expected > live {
-                let tail = actual.index(live..).view::<u16>()?.contiguous()?;
-                ensure!(
-                    tail.try_as_slice::<u16>()?.iter().all(|v| *v == 0),
-                    "{key} non-zero padding"
-                );
-            }
-            check_bf16_bits(key, &actual.index(..live), &reference)?;
-            if gate {
-                reference = rotation.apply(&reference)?;
-                actual = rotation.apply(&actual)?;
-                check_bf16_bits("rotated gate", &actual.index(..live), &reference)?;
-            }
-        }
+        let project = |mode| window.project_padded(&x, &tiles, &rows, mode);
+        let live = count as i32;
+        let padded = engine::io_plan::convrot_rows(live);
+        let pair = weights
+            .matrix("W_gate_up", 0..1)?
+            .forward(&reference, Some(&ids))?;
+        reference = swiglu(&pair)?;
+        check_expert_output(
+            "gate",
+            &project(ExpertProjection::Gate)?,
+            &reference,
+            live,
+            padded,
+        )?;
+        reference = rotation.apply(&reference)?;
+        check_expert_output(
+            "rotated gate",
+            &project(ExpertProjection::RotatedGate)?,
+            &reference,
+            live,
+            padded,
+        )?;
+        reference = weights
+            .matrix("W_down", 0..1)?
+            .forward(&reference, Some(&ids))?;
+        check_expert_output(
+            "down",
+            &project(ExpertProjection::Down)?,
+            &reference,
+            live,
+            padded,
+        )?;
     }
     Ok(())
 }

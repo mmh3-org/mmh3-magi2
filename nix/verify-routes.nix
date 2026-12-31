@@ -58,7 +58,8 @@ runCommand "magi2-verify-routes"
       buckets dispatch dispatch_windows group_bounds routing_is_lossless batch_size_preserves_restore
     verify_crate magi2_tiles ${source}/tiles.rs tiles.json \
       plan_tiles band_swizzle band_unswizzle band_swizzle_is_bijection projection_matrix_rows gate_partitions stream_projection_splits narrow_bank restore_bank_matches_concatenation \
-      attention_bank_elements attention_head_group attention_query_tile attention_shared_fragment attention_reads_the_written_cell attention_covers_the_block
+      attention_bank_elements attention_head_group attention_query_tile attention_shared_fragment attention_reads_the_written_cell attention_covers_the_block \
+      rotation_fragment_sign rotation_column_pair rotation_tile_writer rotation_tile_reader expert_band_offsets expert_down_writer rotation_column_layout
     verify_crate magi2_nibble ${source}/nibble.rs nibble.json \
       direct_signed_nibble signed_nibble_matches_xor_affine halfword_nibble_matches_xor_affine
     verify_crate magi2_io_plan ${source}/io_plan.rs io_plan.json \

@@ -312,15 +312,15 @@ verus! {
             padded % (CONVROT_BUCKET as int) == 0,
             rows * (if gate { 512int } else { 128int }) <= cell
                 < padded * (if gate { 512int } else { 128int }),
-            0 <= lane < (if gate { 4096int } else { 512int }),
+            0 <= lane < 512,
             0 <= turn,
         ensures ({
-            let stride = if gate { 4096int } else { 512int };
+            let stride = 512int;
             let width = if gate { 512int } else { 128int };
             let offset = cell - rows * width;
             &&& padded == ((rows + 511) / 512) * 512
             &&& 0 <= offset % stride < stride
-            &&& 0 <= offset / stride < 128
+            &&& 0 <= offset / stride < width
             &&& rows * width + offset % stride + (offset / stride) * stride == cell
             &&& (rows * width + lane + turn * stride == cell
                 ==> lane == offset % stride && turn == offset / stride)

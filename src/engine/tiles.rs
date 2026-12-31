@@ -469,6 +469,130 @@ verus! {
         }),
     {}
 
+    // A 16 by 16 fragment shares the upper two sign factors of the rotation.
+    #[verifier::bit_vector]
+    proof fn rotation_fragment_sign(k: u32, col: u32)
+        requires k < 256u32, col < 256u32,
+        ensures ({
+            let m = k ^ col;
+            let low = (k & 15u32) ^ (col & 15u32);
+            let high = (k & 240u32) ^ (col & 240u32);
+            let base = ((low & 3u32) == 3u32) != ((low & 12u32) == 12u32);
+            let flip = ((high & 48u32) == 48u32) != ((high & 192u32) == 192u32);
+            (base != flip) == (((((m & 3u32) == 3u32) != ((m & 12u32) == 12u32))
+                != ((m & 48u32) == 48u32)) != ((m & 192u32) == 192u32))
+        }),
+    {}
+
+    #[verifier::bit_vector]
+    proof fn rotation_column_pair(k: u32, col: u32)
+        requires k < 256u32, col < 256u32, col & 64u32 == 0u32,
+        ensures ({
+            let a = k ^ col;
+            let b = k ^ (col | 64u32);
+            let opposite = ((a & 192u32) == 192u32) != ((b & 192u32) == 192u32);
+            &&& (a & 63u32) == (b & 63u32)
+            &&& opposite == ((k >= 128u32) != (col >= 128u32))
+        }),
+    {}
+
+    // A uint4 in either bank holds both groups of four BF16 values for one SIMD lane.
+    #[verifier::bit_vector]
+    proof fn rotation_tile_writer(index: u32)
+        requires index < 8192u32,
+        ensures ({
+            let lane = (index >> 3u32) & 31u32;
+            let page = (index >> 8u32) & 1u32;
+            let part = index >> 9u32;
+            let y = ((lane & 16u32) >> 2u32) | ((lane >> 1u32) & 3u32);
+            let x = ((lane & 1u32) << 2u32) | (lane & 8u32);
+            let row = (page << 4u32) | y | ((index & 4u32) << 1u32);
+            let col = (part << 4u32) | x | (index & 3u32);
+            let writer = ((row & 4u32) << 2u32) | (col & 8u32)
+                | ((row & 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            let offset = (((col >> 4u32) * 2u32 + (row >> 4u32)) * 32u32 + writer) * 8u32
+                + ((row & 8u32) >> 1u32) + (col & 3u32);
+            &&& row < 32u32
+            &&& col < 256u32
+            &&& (index >> 3u32) == (part * 2u32 + page) * 32u32 + lane
+            &&& offset == index
+        }),
+    {}
+
+    #[verifier::bit_vector]
+    proof fn rotation_tile_reader(row: u32, col: u32)
+        requires row < 32u32, col < 256u32,
+        ensures ({
+            let lane = ((row & 4u32) << 2u32) | (col & 8u32)
+                | ((row & 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            let index = ((col >> 4u32) << 9u32) | ((row >> 4u32) << 8u32)
+                | (lane << 3u32) | ((row & 8u32) >> 1u32) | (col & 3u32);
+            let thread = (index >> 3u32) & 31u32;
+            let y = ((thread & 16u32) >> 2u32) | ((thread >> 1u32) & 3u32);
+            let x = ((thread & 1u32) << 2u32) | (thread & 8u32);
+            &&& index < 8192u32
+            &&& (index >> 3u32) == ((col >> 4u32) * 2u32 + (row >> 4u32)) * 32u32 + lane
+            &&& 16u32 * ((index >> 8u32) & 1u32) + y + ((index & 4u32) << 1u32) == row
+            &&& 16u32 * (index >> 9u32) + x + (index & 3u32) == col
+        }),
+    {}
+
+    proof fn expert_band_offsets(expert: int, group: int, band: int, step: int, lane: int)
+        requires
+            0 <= expert < 256, 0 <= group < 16, 0 <= band < 8,
+            0 <= step < 16, 0 <= lane < 16,
+        ensures ({
+            let k = band * 256 + step * 16 + lane;
+            let up = expert * 4096 + band * 256 + group * 16 + lane;
+            let out = expert * 512 + group * 32 + lane;
+            &&& 0 <= k < 2048
+            &&& k / 16 == band * 16 + step
+            &&& k % 16 == lane
+            &&& up / 4096 == expert == (up + 2048) / 4096
+            &&& out / 512 == expert == (out + 16) / 512
+            &&& (up + 2048) * 512 + 511 < 536870912
+            &&& (out + 16) * 2048 + k < 268435456
+        }),
+    {}
+
+    #[verifier::bit_vector]
+    proof fn expert_down_writer(tid: u32, item: u32, row: u32, col: u32, live: u32)
+        requires
+            tid < 512u32, item < 32u32, row < live, live <= 32u32, col < 512u32,
+        ensures ({
+            let lane = tid & 31u32;
+            let y = ((lane & 16u32) >> 2u32) | ((lane >> 1u32) & 3u32);
+            let x = ((lane & 1u32) << 2u32) | (lane & 8u32);
+            let r = 16u32 * (item >> 4u32) + y + 8u32 * ((item >> 2u32) & 1u32);
+            let c = 32u32 * (tid >> 5u32) + 16u32 * ((item >> 3u32) & 1u32) + x + (item & 3u32);
+            let owner = (col & 480u32) | ((row & 4u32) << 2u32) | (col & 8u32)
+                | ((row & 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            let element = (row & 16u32) | ((col & 16u32) >> 1u32)
+                | ((row & 8u32) >> 1u32) | (col & 3u32);
+            &&& r < 32u32 && c < 512u32
+            &&& owner < 512u32 && element < 32u32
+            &&& (r < live && r == row && c == col) <==> (tid == owner && item == element)
+        }),
+    {}
+
+    proof fn rotation_column_layout(group: int, part: int, y: int, x: int, row: int, col: int)
+        requires
+            0 <= group < 16, 0 <= part < 2, 0 <= y < 16, 0 <= x < 16,
+            0 <= row < 32, 0 <= col < 256,
+        ensures ({
+            let block = group % 8;
+            let r = group / 8 * 16 + y;
+            let c = block / 4 * 128 + block % 4 * 16 + part * 64 + x;
+            let owner = row / 16 * 8 + col / 128 * 4 + (col / 16) % 4;
+            &&& 0 <= r < 32
+            &&& 0 <= c < 256
+            &&& (c / 64) % 2 == part
+            &&& 0 <= owner < 16
+            &&& (r == row && c == col) <==> (group == owner && part == (col / 64) % 2
+                    && y == row % 16 && x == col % 16)
+        }),
+    {}
+
     #[verifier::bit_vector]
     proof fn attention_reads_the_written_cell(index: u32)
         requires index < 4096u32,

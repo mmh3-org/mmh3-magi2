@@ -489,7 +489,7 @@ pub struct RawInt4 {
 }
 
 impl RawInt4 {
-    fn affine_slice(&self, experts: Range<usize>) -> Result<Int4> {
+    pub(super) fn affine_slice(&self, experts: Range<usize>) -> Result<Int4> {
         let shape = self.codes.shape();
         let n = shape[1] as usize;
         let stride = n * shape[2] as usize;

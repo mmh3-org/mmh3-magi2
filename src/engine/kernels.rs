@@ -1,8 +1,10 @@
 #![allow(unsafe_code)]
 
+mod expert;
 mod gqa;
 pub(super) mod projections;
 pub(super) use crate::engine::tiles::MAX_ATTENTION_ROWS;
+pub(crate) use expert::{ExpertProjection, ExpertWindow};
 pub(super) use gqa::full_gqa;
 
 use anyhow::{Context, Result, ensure};
@@ -889,101 +891,8 @@ const MPP_W4A8_BLK_DENSE_SRC: &str = r#"
 "#;
 
 pub(crate) const CONVROT_TILE_ROWS: usize = 32;
+const _: () = assert!(CONVROT_TILE_ROWS == 32);
 pub(crate) const W4A8_TILE_ROWS: usize = 64;
-
-// The affine path rounds the scale to BF16 first. Codebook levels multiply
-// by the original FP32 channel scale and round only the product.
-const MPP_CONVROT_EXPERT_SRC: &str = r#"
-    constexpr int K = GATE ? 512 : 2048;
-    constexpr int N = GATE ? 4096 : 512;
-    const short2 at = frag_coord(ushort(thread_position_in_threadgroup.x & 31));
-    constexpr int OUT = GATE ? N/2 : N;
-    constexpr int STRIDE = GATE ? OUT : 16;
-    constexpr int WIDTH = GATE ? 16 : 32;
-    const int col = int(threadgroup_position_in_grid.x) * WIDTH * 2
-                  + int(thread_position_in_threadgroup.x >> 5) * WIDTH;
-    // A final grid row initialises the extra storage before ConvRot reads it.
-    if (threadgroup_position_in_grid.y == uint(tiles_shape[0])) {
-        const size_t rows = size_t(tokens_shape[0]);
-        const size_t padded = ((rows + BUCKET - 1) / BUCKET) * BUCKET;
-        const size_t first = rows * (OUT / 4) + thread_position_in_grid.x;
-        for (size_t i = first; i < padded * (OUT / 4); i += N)
-            ((device bfloat4*)out)[i] = bfloat4(0);
-        return;
-    }
-    // MLX places inputs smaller than eight elements in constant memory.
-    const uint index = threadgroup_position_in_grid.y * 3;
-    const uint begin = tiles[index + 1], end = tiles[index + 2];
-    const size_t row0 = size_t(tiles[index]) * N + col + at.y;
-    const device bfloat* src[ROWS / 8];
-    float scales[4];
-    _Pragma("clang loop unroll(full)") for (short i = 0; i < 4; ++i) {
-        const float scale = w_scale[row0 + (i >> 1)*STRIDE + (i & 1)*8];
-        scales[i] = CODEBOOK ? scale : float(bfloat(scale));
-    }
-    _Pragma("clang loop unroll(full)") for (short i = 0; i < ROWS / 8; ++i) {
-        const uint r = min(begin + at.y + 8*i, end - 1);
-        src[i] = a + size_t(GATE ? tokens[r] : r) * K + at.x;
-    }
-    vec<float, 8> acc[ROWS / 16][2];
-    _Pragma("clang loop unroll(full)") for (short i = 0; i < ROWS / 16; ++i) {
-        acc[i][0] = vec<float, 8>(0);
-        acc[i][1] = vec<float, 8>(0);
-    }
-    _Pragma("clang loop unroll_count(2)")
-    for (int k = 0; k < K; k += 16) {
-        vec<bfloat, 8> right[2];
-        _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
-            _Pragma("clang loop unroll(full)") for (short r = 0; r < 2; ++r) {
-                const size_t offset = (row0 + n*STRIDE + r*8) * K + k + at.x;
-                float4 q;
-                if constexpr (CODEBOOK) {
-                    q = float4(((const device char4*)w)[offset / 4]);
-                } else {
-                    const ushort raw = ((const device ushort*)w)[offset / 4];
-                    q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
-                }
-                const bfloat4 scaled = bfloat4(q * scales[2*n + r]);
-                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
-                    right[n][4*r + j] = scaled[j];
-            }
-        }
-        _Pragma("clang loop unroll(full)") for (short m = 0; m < ROWS / 16; ++m) {
-            vec<bfloat, 8> left;
-            _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
-                const bfloat4 v = *(const device bfloat4*)(src[2*m + i] + k);
-                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
-                    left[i*4 + j] = v[j];
-            }
-            mul_frag<true, bfloat, bfloat, float>(acc[m][0], acc[m][1], left, right[0], right[1]);
-        }
-    }
-    _Pragma("clang loop unroll(full)") for (short m = 0; m < ROWS / 16; ++m) {
-        _Pragma("clang loop unroll(full)") for (short i = 0; i < 2; ++i) {
-            const uint row = begin + 16*m + at.y + 8*i;
-            if (row >= end) continue;
-            if constexpr (GATE) {
-                bfloat4 v;
-                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j) {
-                    const float g = min(float(bfloat(acc[m][0][4*i + j])), 7.0f);
-                    const float u = clamp(float(bfloat(acc[m][1][4*i + j])), -7.0f, 7.0f);
-                    // The reference rounds the sigmoid input before exp converts it to base two.
-                    volatile float x = g * 1.702f;
-                    const float t = 1.0f / (1.0f + metal::exp(metal::abs(x)));
-                    v[j] = bfloat(g * (g < 0 ? t : 1.0f - t) * (u + 1.0f));
-                }
-                *(device bfloat4*)(out + size_t(row)*OUT + col + at.x) = v;
-                continue;
-            }
-            _Pragma("clang loop unroll(full)") for (short n = 0; n < 2; ++n) {
-                bfloat4 v;
-                _Pragma("clang loop unroll(full)") for (short j = 0; j < 4; ++j)
-                    v[j] = bfloat(acc[m][n][4*i + j]);
-                *(device bfloat4*)(out + size_t(row)*N + col + n*16 + at.x) = v;
-            }
-        }
-    }
-"#;
 
 // Grouped MoE per-256-block W4A8 Gate+Up + Fused Token Gather + Clamped SwiGLU
 // (64T split, Verus-proved tile plan). Reads x_i8/x_scale directly via `tokens` (zero take_axis).
@@ -1593,18 +1502,6 @@ thread_local! {
         },
     ).expect("mpp_w4a8_blk_dense kernel");
 
-    static K_MPP_CONVROT_EXPERT: MetalKernel = MetalKernel::new(
-        "magi2_convrot_expert",
-        &["a", "w", "w_scale", "tiles", "tokens"],
-        &["out"],
-        MPP_CONVROT_EXPERT_SRC,
-        MetalKernelOptions {
-            header: MPP_HEADER.to_string(),
-            ensure_row_contiguous: true,
-            atomic_outputs: false,
-        },
-    ).expect("magi2_convrot_expert kernel");
-
     static K_MPP_W4A8_BLK_MOE_GU: MetalKernel = MetalKernel::new(
         "mpp_w4a8_blk_moe_gu",
         &["a", "a_scale", "w", "w_scale", "tiles", "tokens"],
@@ -2156,95 +2053,6 @@ pub fn mpp_w4a8_blk_moe_gate_up_swiglu(
     Ok(out.into_iter().next().unwrap())
 }
 
-pub(crate) fn convrot_expert(
-    input: &Array,
-    codebook: Option<super::int4::ExpertCodebook<'_>>,
-    bank: &super::int4::RawInt4,
-    tiles: &Array,
-    tokens: &Array,
-    gate: bool,
-) -> Result<Array> {
-    let (k, n) = if gate { (512, 4096) } else { (2048, 512) };
-    use super::io_plan::{CONVROT_BUCKET, convrot_rows};
-    use mlx_rs::ops::indexing::IndexOp;
-    let rows = i32::try_from(tokens.size())?;
-    ensure!(rows > 0, "empty MAGI-2 ConvRot window");
-    let padded = convrot_rows(rows);
-    ensure!(
-        input.ndim() == 2
-            && input.shape()[1] == k
-            && input.dtype() == Dtype::Bfloat16
-            && (gate || input.shape()[0] == padded)
-            && bank.codes.ndim() == 3
-            && bank.codes.shape()[1..] == [n, k / 8]
-            && bank.scales.shape() == &bank.codes.shape()[..2]
-            && bank.codes.dtype() == Dtype::Uint32
-            && bank.scales.dtype() == Dtype::Float32
-            && tiles.ndim() == 2
-            && tiles.shape()[1] == 3
-            && tiles.dtype() == Dtype::Uint32
-            && tokens.ndim() == 1
-            && tokens.dtype() == Dtype::Uint32
-            && tiles.shape()[0] > 0,
-        "invalid MAGI-2 ConvRot expert layout"
-    );
-    let levels = if let Some(book) = &codebook {
-        let count = i32::try_from(book.experts)?;
-        ensure!(
-            (1..=bank.codes.shape()[0]).contains(&count),
-            "invalid codebook expert count"
-        );
-        // Only this window has validated relative scales. A partial last
-        // window can reuse storage from a larger one.
-        Some(expand_levels(
-            &bank.codes,
-            &bank.scales,
-            book.relative,
-            book.table,
-            &[count, n, k],
-            true,
-        )?)
-    } else {
-        None
-    };
-    let grid = tiles.shape()[0]
-        .checked_add(i32::from(padded > rows))
-        .context("too many ConvRot tiles")?;
-    let out = K_MPP_CONVROT_EXPERT.with(|kernel| unsafe {
-        kernel.apply(
-            &[
-                input,
-                levels.as_ref().unwrap_or(&bank.codes),
-                &bank.scales,
-                tiles,
-                tokens,
-            ],
-            &[MetalKernelOutput {
-                shape: vec![padded, if gate { n / 2 } else { n }],
-                dtype: Dtype::Bfloat16,
-            }],
-            (n, grid, 1),
-            (64, 1, 1),
-            MetalKernelApplyOptions {
-                template_args: vec![
-                    ("GATE".into(), TemplateArg::Bool(gate)),
-                    ("BUCKET".into(), TemplateArg::Int(CONVROT_BUCKET)),
-                    ("CODEBOOK".into(), TemplateArg::Bool(codebook.is_some())),
-                    ("ROWS".into(), TemplateArg::Int(CONVROT_TILE_ROWS as i32)),
-                ],
-                ..Default::default()
-            },
-        )
-    })?;
-    // Keep the padded height through the intervening rotation. Only live rows have routes.
-    let y = out.into_iter().next().unwrap();
-    Ok(if !gate && rows < padded {
-        y.index(..rows)
-    } else {
-        y
-    })
-}
-
 pub fn mpp_w4a8_blk_moe_down(
     a_i8: &Array,
     a_scale: &Array,
@@ -2392,6 +2200,180 @@ mod tests {
         assert_eq!(
             mismatch.as_type::<i32>()?.sum(false)?.item_exact::<i32>(),
             0
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn fused_rotation_respects_uneven_expert_tiles_and_padding() -> Result<()> {
+        use crate::engine::{
+            int4::{RawInt4, Rotation},
+            tiles,
+        };
+        let input = fixture(&[37, 512], 892).as_dtype(Dtype::Bfloat16)?;
+        let bank = RawInt4 {
+            codes: fixture(&[4, 4096, 64], 1409).view::<u32>()?,
+            scales: fixture(&[4, 4096], 659),
+        };
+        let ids: Vec<u32> = (0..513)
+            .map(|i| match i {
+                0 => 0,
+                1..=32 => 2,
+                _ => 3,
+            })
+            .collect();
+        let tokens: Vec<u32> = (0..513).map(|i| (i * 13) % 37).collect();
+        let plan = tiles::plan_tiles(&ids, 4, CONVROT_TILE_ROWS);
+        let tiles = Array::from_slice(&tiles::pack_tile_words(&plan), &[plan.len() as i32, 3]);
+        let tokens = Array::from_slice(&tokens, &[513]);
+        let down = RawInt4 {
+            codes: fixture(&[4, 512, 256], 1237).view::<u32>()?,
+            scales: fixture(&[4, 512], 7001),
+        };
+        let window = ExpertWindow::from_banks((&bank, None), (&down, None), 4)?;
+        let project = |mode| window.project_padded(&input, &tiles, &tokens, mode);
+        let gate = project(ExpertProjection::Gate)?;
+        let fused = project(ExpertProjection::RotatedGate)?;
+        assert_eq!(fused.shape(), &[1024, 2048]);
+        let rotation = Rotation::new()?;
+        exact(&fused, &rotation.apply(&gate)?)?;
+        let ids = Array::from_slice(&ids, &[513]);
+        let x = input.take_axis(&tokens, 0)?.expand_dims(1)?;
+        let gu = bank.affine_slice(0..4)?.forward(&x, Some(&ids))?;
+        let y = rotation.apply(&crate::engine::int4::swiglu(&gu)?)?;
+        let reference = down.affine_slice(0..4)?.forward(&y, Some(&ids))?;
+        exact(
+            &window.forward(&input, &tiles, &tokens)?,
+            &reference.reshape(&[513, 512])?,
+        )
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn fused_codebook_experts_ignore_the_unused_end_of_a_slot() -> Result<()> {
+        use crate::engine::{
+            int4::{ExpertCodebook, Int4, RawInt4, Rotation, swiglu},
+            tiles,
+        };
+        // The final window has two live experts in a slot allocated for three.
+        let lut: Vec<i8> = (0..127 * 16)
+            .map(|i| ((i * 17 + 5) % 83 - 41) as i8)
+            .collect();
+        let table = Array::from_slice(&lut, &[127, 16]);
+        let bank = |n: i32, k: i32| -> Result<(RawInt4, Array, Int4)> {
+            let words: Vec<u32> = [0x7654_3210, 0xfedc_ba98].repeat((3 * n * k / 16) as usize);
+            let scales: Vec<f32> = (0..3 * n)
+                .map(|i| (13 + i % 41) as f32 * 0.000137)
+                .collect();
+            let relative: Vec<u8> = (0..3 * n * k / 16)
+                .map(|i| ((i * 67) % 127) as u8)
+                .collect();
+            let packed = RawInt4 {
+                codes: Array::from_slice(&words, &[3, n, k / 8]),
+                scales: Array::from_slice(&scales, &[3, n]),
+            };
+            let dense: Vec<f32> = (0..(2 * n * k) as usize)
+                .map(|i| {
+                    let row = usize::from(relative[i / 16]);
+                    f32::from(lut[16 * row + i % 16]) * scales[i / k as usize]
+                })
+                .collect();
+            let matrix = Array::from_slice(&dense, &[2, n, k])
+                .as_dtype(Dtype::Bfloat16)?
+                .transpose_axes(&[0, 2, 1])?;
+            Ok((
+                packed,
+                Array::from_slice(&relative, &[3 * n, k / 16]),
+                Int4::Codebook(matrix),
+            ))
+        };
+        let (up, u, up_ref) = bank(4096, 512)?;
+        let (down, d, down_ref) = bank(512, 2048)?;
+        let window = ExpertWindow::from_banks(
+            (
+                &up,
+                Some(ExpertCodebook {
+                    table: &table,
+                    relative: &u,
+                    experts: 2,
+                }),
+            ),
+            (
+                &down,
+                Some(ExpertCodebook {
+                    table: &table,
+                    relative: &d,
+                    experts: 2,
+                }),
+            ),
+            2,
+        )?;
+        let ids: Vec<u32> = (0..97).map(|i| u32::from(i >= 33)).collect();
+        let plan = tiles::plan_tiles(&ids, 2, CONVROT_TILE_ROWS);
+        let tiles = Array::from_slice(&tiles::pack_tile_words(&plan), &[plan.len() as i32, 3]);
+        let tokens = Array::from_slice(&(0..97u32).collect::<Vec<_>>(), &[97]);
+        let input = fixture(&[97, 512], 7919).as_dtype(Dtype::Bfloat16)?;
+        let ids = Array::from_slice(&ids, &[97]);
+        let gate = swiglu(&up_ref.forward(&input.expand_dims(1)?, Some(&ids))?)?;
+        let hidden = Rotation::new()?.apply(&gate)?;
+        let out = down_ref.forward(&hidden, Some(&ids))?;
+        exact(
+            &window.forward(&input, &tiles, &tokens)?,
+            &out.reshape(&[97, 512])?,
+        )
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn expert_rotation_matches_the_full_bf16_product() -> Result<()> {
+        let rot = crate::engine::int4::Rotation::new()?;
+        let check = |x: Array| exact(&expert::rotate_expert(&x)?, &rot.apply(&x)?);
+        for rows in [1, 2, 15, 16, 17, 31, 32, 33, 511, 512, 513, 2_048] {
+            check(fixture(&[rows, 2048], 711).as_dtype(Dtype::Bfloat16)?)?;
+        }
+        let mut values = vec![0.0f32; 256 * 256];
+        for (i, group) in values.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+            group[i] = 1.;
+        }
+        check(Array::from_slice(&values, &[32, 2048]).as_dtype(Dtype::Bfloat16)?)?;
+        for (i, group) in values.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+            for (j, x) in group.iter_mut().enumerate() {
+                let sign = if (i ^ j).count_ones().is_multiple_of(2) {
+                    1.
+                } else {
+                    -1.
+                };
+                *x = sign * if i == j { 1. / 524_288. } else { 1. };
+            }
+        }
+        check(Array::from_slice(&values, &[32, 2048]).as_dtype(Dtype::Bfloat16)?)?;
+        // Choose signs so that one column per row only accumulates negative zero.
+        let zeros: Vec<u16> = (0..=u16::MAX)
+            .map(|index| {
+                let bits = (index >> 8) ^ (index & 255);
+                let flips = (bits & (bits >> 1) & 0x55).count_ones();
+                if flips.is_multiple_of(2) { 0x8000 } else { 0 }
+            })
+            .collect();
+        check(Array::from_slice(&zeros, &[32, 2048]).view_dtype(Dtype::Bfloat16)?)?;
+        // A negative, non-zero sum can legitimately round to negative zero in BF16.
+        let mut impulse = vec![0u16; 32 * 2048];
+        for (i, group) in impulse.as_chunks_mut::<256>().0.iter_mut().enumerate() {
+            group[i] = 0x8001;
+        }
+        check(Array::from_slice(&impulse, &[32, 2048]).view_dtype(Dtype::Bfloat16)?)?;
+        // Comparing an FP32 accumulator with zero can flush tiny non-zero values on Metal.
+        let tiny: Vec<u16> = (0..values.len())
+            .map(|i| {
+                let bits = (i as u32).wrapping_mul(3_368_574_113);
+                ((bits >> 16) as u16) & 0x83ff
+            })
+            .collect();
+        check(Array::from_slice(&tiny, &[32, 2048]).view_dtype(Dtype::Bfloat16)?)?;
+        assert!(expert::rotate_expert(&fixture(&[1, 2048], 72)).is_err());
+        assert!(
+            expert::rotate_expert(&fixture(&[2, 1024], 72).as_dtype(Dtype::Bfloat16)?).is_err()
         );
         Ok(())
     }

@@ -243,9 +243,8 @@ impl Experts<'_> {
                         (Activations::I8(q, scale), Product::Matrix(tiles)) => {
                             Self::run_group_mpp(q, scale, tokens, tiles, &raw.up, &raw.dn)?
                         }
-                        (Activations::Bf16(rot, input), Product::Matrix(tiles)) => {
+                        (Activations::Bf16(_, input), Product::Matrix(tiles)) => {
                             Self::convrot_group(
-                                rot,
                                 input,
                                 tokens,
                                 tiles,
@@ -359,7 +358,6 @@ impl Experts<'_> {
     }
 
     fn convrot_group(
-        rotation: &Rotation,
         rotated: &Array,
         tokens: &[u32],
         tile_words: &[u32],
@@ -367,26 +365,10 @@ impl Experts<'_> {
         tables: Option<&[Array; 2]>,
         experts: usize,
     ) -> Result<Array> {
-        use super::kernels::convrot_expert;
+        use super::kernels::ExpertWindow;
         let rows = Array::from_slice(tokens, &[tokens.len() as i32]);
         let tiles = Array::from_slice(tile_words, &[(tile_words.len() / 3) as i32, 3]);
-        let active = convrot_expert(
-            rotated,
-            slot.codebook(tables, experts, true)?,
-            &slot.up,
-            &tiles,
-            &rows,
-            true,
-        )?;
-        let hidden = rotation.apply(&active)?;
-        convrot_expert(
-            &hidden,
-            slot.codebook(tables, experts, false)?,
-            &slot.dn,
-            &tiles,
-            &rows,
-            false,
-        )
+        ExpertWindow::new(slot, tables, experts)?.forward(rotated, &tiles, &rows)
     }
 
     fn convrot_vectors(
