@@ -2,7 +2,10 @@ use super::{
     Array, Dtype, MPP_HEADER, MetalKernel, MetalKernelApplyOptions, MetalKernelOptions,
     MetalKernelOutput, Result, TemplateArg, WEIGHT_PAIR, ensure, expert::HEADER,
 };
-use crate::engine::{int4::DenseInt4, tiles::mlp_matrix_rows};
+use crate::engine::{
+    int4::DenseInt4,
+    tiles::{attention_output_rows, attention_output_threads, mlp_matrix_rows},
+};
 
 thread_local! {
     static SPLIT: MetalKernel = MetalKernel::new(
@@ -49,7 +52,7 @@ fn check(weights: &DenseInt4, channels: i32, width: i32) -> Result<()> {
             && weights.codes.dtype() == Dtype::Uint32
             && weights.scales.shape() == [channels]
             && weights.scales.dtype() == Dtype::Float32,
-        "invalid MAGI-2 MLP weight layout"
+        "invalid MAGI-2 projection weight layout"
     );
     Ok(())
 }
@@ -333,6 +336,57 @@ const COMBINE: &str = r#"
     }
 "#;
 
+const ATTENTION_OUTPUT: &str = r#"
+    const uint count = x_shape[0];
+    const uint gid = threadgroup_position_in_grid.x;
+    const uint band = (gid / (4 * 48)) * 4;
+    const uint height = min(4u, (count + 31) / 32 - band);
+    const uint pos = gid % (4 * 48);
+    const uint first = (band + pos % height) * 32;
+    const uint head = pos / height;
+    const uint tid = thread_position_in_threadgroup.x;
+    const short2 at = frag_coord(ushort(tid & 31));
+    const uint col = head * 128 + (tid >> 5) * 32;
+    const ModalityTile tile = {first, count, 0, head};
+    vec<float, 8> acc[2][2];
+    project_pair<8192>(x, words, scales, tile, col + at.y, 16, at, acc);
+    _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
+        _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
+            vec<bfloat, 8> result;
+            _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 8; ++i) result[i] = bfloat(acc[m][n][i]);
+            emit_fragment(out, result, first + 16 * m + at.y, count, col + n * 16 + at.x, 6144);
+        }
+    }
+"#;
+
+thread_local! {
+    static PROJECT_OUTPUT: MetalKernel = MetalKernel::new(
+        "magi2_attention_output",
+        &["x", "words", "scales"],
+        &["out"],
+        ATTENTION_OUTPUT,
+        projection_options(),
+    ).expect("MAGI-2 attention output projection");
+}
+
+pub(in crate::engine) fn attention_output(x: &Array, w: &DenseInt4) -> Result<Array> {
+    let &[rows, 8192] = x.shape() else {
+        anyhow::bail!("expected attention output of width 8192")
+    };
+    ensure!(x.dtype() == Dtype::Bfloat16 && attention_output_rows(rows));
+    check(w, 6144, 8192)?;
+    let mut out = PROJECT_OUTPUT.with(|kernel| unsafe {
+        kernel.apply(
+            &[x, &w.codes, &w.scales],
+            &[output(vec![rows, 6144])],
+            (attention_output_threads(rows), 1, 1),
+            (128, 1, 1),
+            Default::default(),
+        )
+    })?;
+    Ok(out.remove(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -463,6 +517,26 @@ mod tests {
                     .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn attention_output_matches_affine_int4_and_rejects_split_reductions() -> Result<()> {
+        let (weights, reference) = matrices(1, 6144, 8192, 83)?;
+        let x = fixture(&[2113, 8192], 1711).as_dtype(Dtype::Bfloat16)?;
+        for rows in [1, 12, 13, 31, 32] {
+            assert!(attention_output(&x.index(..rows), &weights).is_err());
+        }
+        for rows in [
+            33, 34, 47, 63, 64, 65, 127, 128, 129, 195, 2047, 2048, 2049, 2113,
+        ] {
+            let part = x.index(..rows);
+            let expected = reference[0].forward(&part, None)?;
+            exact(&attention_output(&part, &weights)?, &expected)?;
+        }
+        assert!(attention_output(&x.as_type::<f32>()?, &weights).is_err());
+        assert!(attention_output(&x.reshape(&[2113 * 2, 4096])?, &weights).is_err());
         Ok(())
     }
 }

@@ -403,6 +403,78 @@ mod tests {
 pub const MAX_ATTENTION_ROWS: i32 = 524_287;
 const _: () = assert!(MAX_ATTENTION_ROWS as u32 == u32::MAX / (64 * 128));
 
+// At 6,144 output channels MLX splits the reduction if it sees only one row tile.
+#[cfg_attr(verus_keep_ghost, verus_spec(eligible =>
+    ensures eligible == (33 <= rows <= 262143),
+))]
+pub(crate) const fn attention_output_rows(rows: i32) -> bool {
+    rows >= 33 && rows <= i32::MAX / 8192
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(threads =>
+    requires 33 <= rows <= 262143,
+    ensures
+        0 < threads <= 50331648,
+        (threads as int) == ((rows as int + 31) / 32) * 48 * 128,
+        threads % 128 == 0,
+))]
+pub(crate) const fn attention_output_threads(rows: i32) -> i32 {
+    ((rows + 31) / 32) * 48 * 128
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    proof fn attention_output_partition(rows:int)
+        requires 33 <= rows <= 262143,
+        ensures
+            512int / (((rows + 31) / 32) * (6144int / 32)) <= 1,
+            rows * 8192 <= i32::MAX as int,
+    {
+        let tiles = ((rows + 31) / 32) * 192;
+        assert(384 <= tiles);
+        assert(512int / tiles <= 1) by (nonlinear_arith) requires tiles >= 384;
+    }
+
+    proof fn attention_output_offsets(
+        rows:int, tile:int, head:int, sg:int, half:int, r:int, lane:int, tap:int,
+    )
+        requires
+            33 <= rows <= 262143, 0 <= tile < (rows + 31) / 32,
+            0 <= head < 48, 0 <= sg < 4, 0 <= half < 2,
+            0 <= r < 32, 0 <= lane < 16, lane % 4 == 0, 0 <= tap < 8192,
+        ensures ({
+            let col = head * 128 + sg * 32 + half * 16 + lane;
+            let row = tile * 32 + r;
+            let src = if row < rows { row } else { rows - 1 };
+            &&& tile * 32 < rows
+            &&& 0 <= col && col + 3 < 6144
+            &&& 0 <= src * 8192 + tap < rows * 8192
+            &&& 0 <= (col + 3) * 8192 + tap < 6144 * 8192
+            &&& row < rows ==> 0 <= row * 6144 + col <= rows * 6144 - 4
+        }),
+    {}
+}
+
+#[cfg(test)]
+#[test]
+fn attention_output_preserves_short_mlx_reductions() {
+    for rows in 1..=4097 {
+        let groups = ((rows + 31) / 32) * (6144 / 32);
+        assert_eq!(attention_output_rows(rows), rows >= 13 && 512 / groups <= 1);
+        if attention_output_rows(rows) {
+            assert_eq!(
+                attention_output_threads(rows) / 128,
+                ((rows + 31) / 32) * 48
+            );
+        }
+    }
+    assert_eq!(attention_output_threads(262_143), 50_331_648);
+    assert!(attention_output_rows(262_143));
+    for rows in [i32::MIN, -1, 0, 262_144, i32::MAX] {
+        assert!(!attention_output_rows(rows));
+    }
+}
+
 // MLX v0.32.2 on M5 Max uses a vector reduction below 13 rows for K=6144 and N=10240.
 #[cfg_attr(verus_keep_ghost, verus_spec(matrix =>
     ensures matrix == (13 <= rows <= MAX_ATTENTION_ROWS),

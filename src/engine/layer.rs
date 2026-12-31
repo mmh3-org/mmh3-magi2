@@ -316,12 +316,18 @@ impl Layer<'_> {
         } else {
             self.attention_from_heads(&x, &gate)?
         };
-        self.linear(
-            "attention.linear_proj",
-            &out,
-            self.groups(),
-            self.arch.hidden,
-        )
+        let key = "attention.linear_proj";
+        if let Precision::Reference(rot) = &self.seq.precision
+            && self.routed
+            && self.uses_gqa(out.shape()[0])
+            && self.arch.hidden == 6144
+            && super::tiles::attention_output_rows(out.shape()[0])
+            && !self.weights.has_codebook(key)
+        {
+            let matrix = self.cache.dense_matrix(&self.weights, key, 0..6144)?;
+            return super::kernels::mlp::attention_output(&rot.apply(&out)?, &matrix);
+        }
+        self.linear(key, &out, self.groups(), self.arch.hidden)
     }
 
     fn attention_from_heads(&mut self, x: &Array, gate: &Array) -> Result<Array> {
