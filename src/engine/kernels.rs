@@ -2590,6 +2590,54 @@ mod tests {
 
     #[test]
     #[ignore = "uses the local Metal device"]
+    fn attention_keeps_independent_maxima_across_blocks() -> Result<()> {
+        // The two query rows in each lane favour opposite ends of each block.
+        // The last key has the highest positive logit for the first row.
+        for rows in [33, 64, 65, 95, 96, 97, 257] {
+            let queries = (0..64 * rows * 128)
+                .map(|i| {
+                    if (i / 128 % rows / 8) % 2 == 0 {
+                        1.0f32
+                    } else {
+                        -1.0
+                    }
+                })
+                .collect::<Vec<_>>();
+            let keys = (0..8 * rows * 128)
+                .map(|i| {
+                    let r = i / 128 % rows;
+                    if r == rows - 1 {
+                        4.0f32
+                    } else {
+                        let sign = if r % 32 < 16 { -1.0 } else { 1.0 };
+                        sign * (1.0 + (r / 32) as f32 / 4.0)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let q = Array::from_slice(&queries, &[1, 64, rows, 128]).as_dtype(Dtype::Bfloat16)?;
+            let k = Array::from_slice(&keys, &[1, 8, rows, 128]).as_dtype(Dtype::Bfloat16)?;
+            let v = fixture(&[1, 8, rows, 128], 331).as_dtype(Dtype::Bfloat16)?;
+            let sink_logits: [f32; 64] = std::array::from_fn(|h| (h as f32 - 32.0) * 2.0);
+            let sinks = Array::from_slice(&sink_logits, &[64]).as_dtype(Dtype::Bfloat16)?;
+            let gates = mlx_rs::ops::sigmoid(fixture(&[rows, 64], 237))?;
+            let y = mlx_rs::fast::scaled_dot_product_attention(
+                &q,
+                &k,
+                &v,
+                128f32.sqrt().recip(),
+                None,
+                &sinks,
+            )?;
+            exact(
+                &full_gqa(&q, &k, &v, &sinks, &gates)?,
+                &fused_attn_gate_transpose(&y, &gates)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
     fn attention_preserves_cancellation_across_key_halves() -> Result<()> {
         // Each pair of identical keys contributes nearly opposite values.
         // An alternative grouping of the FP32 products can change the BF16 result.

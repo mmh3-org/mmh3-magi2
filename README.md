@@ -22,16 +22,17 @@ Active time includes work from launch to output for whole clips. The one-pass te
 
 ### Five-second run
 
-Generating a clip of a woman skipping rope took **34 min 42.928 s** on `c1e37ea`, from CLI launch to exit. We requested five seconds at 896 × 512 and 12.5 fps. The output contains 65 frames (5.20 s) and 44.1 kHz stereo AAC. Both runs used the same [`jumprope_jp` prompt](https://github.com/hibalos/magi2-single-gpu-bench/blob/53767173c17e93c2914e68997866d469deec9310/prompts/benchmark_prompts.json), seed 42, signed INT4 weights on the internal SSD, BF16 activations, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`.
+We timed the CLI from launch to exit while generating a clip of a woman skipping rope. We requested five seconds at 896 × 512 and 12.5 fps. The output contains 65 frames (5.20 s) and 44.1 kHz stereo AAC. Every run used the same [`jumprope_jp` prompt](https://github.com/hibalos/magi2-single-gpu-bench/blob/53767173c17e93c2914e68997866d469deec9310/prompts/benchmark_prompts.json), seed 42, signed INT4 weights on the internal SSD, BF16 activations, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`.
 
 | Uninterrupted run | Input preparation | Sampling | Decoding through exit | Total |
 | --- | ---: | ---: | ---: | ---: |
 | Before expert buffer reuse and attention sharing | 24.2 s | 39 min 49.9 s | 25.4 s | 40 min 39.565 s |
-| With both changes | 18.4 s | 33 min 58.2 s | 26.3 s | 34 min 42.928 s |
+| With both changes (`c1e37ea`) | 18.4 s | 33 min 58.2 s | 26.3 s | 34 min 42.928 s |
+| With the three-stage expert kernel | 15.9 s | 26 min 39.2 s | 25.3 s | **27 min 20.362 s** |
 
-The totals exclude time waiting to launch. File timestamps give approximate stage times. Both runs peaked at 8.12 GiB of MLX allocations during sampling. The prompt embeddings, video and audio latents and MP4 files were byte-identical. Fast jumps softened the eyes and the last three frames showed little movement.
+The totals exclude time waiting to launch. File timestamps give approximate stage times. The sampler reported a peak of 8.12 GiB in each run. The last run used the three-stage expert kernel with the earlier QKV and attention code. The prompt embeddings, video and audio latents and MP4 files were byte-identical. Fast jumps softened the eyes and the last three frames showed little movement.
 
-The two totals alone cannot isolate the effect of the code changes. We ran the same prepared input through 40 layers with each build twice, reversing the order for the second pair. The earlier build took 124.706 s and 134.683 s. The newer build took 126.145 s and 132.584 s. The mean difference was only 0.33 s and the faster build changed with the order. All four output files matched.
+The Mac was shared and the run times varied even in unchanged layers. To compare the first two builds, we ran the same prepared input through 40 layers with each build twice, reversing the order for the second pair. The earlier build took 124.706 s and 134.683 s. The newer build took 126.145 s and 132.584 s. The mean difference was only 0.33 s and the faster build changed with the order. All four output files matched.
 
 The older 17-minute result at 640 × 352 used a different workload with INT8 activations, ten steps, residual reuse and GPU video decoding. In a separate 896 × 512 comparison on the same seed those settings gave SSIM 0.8724 and PSNR 25.07 dB against the 16-step reference. Keep them off for fidelity comparisons.
 
@@ -150,9 +151,21 @@ We timed the 62-layer encoder with the same 330-token prompt, including its temp
 - In the first 128 terms of the rotation, columns 64 apart within a 128-column block agree up to sign. The kernel shares that partial sum and finishes each column separately, saving a quarter of the products in the rotation. It converts exact negative zero to positive zero before rounding.
 - Matrix batches of at least 512 rows round the output storage up to a multiple of 512 for reuse across experts. One extra threadgroup clears any padding. Only live rows reach the mixer. Short signed batches that originally used MLX vector reductions still use them, even if a weight window splits a batch.
 - On routed layers with signed INT4 QKV weights, the [M5 QKV kernel](src/engine/kernels/qkv.rs) projects 32 rows and one 128-channel head per threadgroup. It rounds to BF16, applies RMS normalisation and rotary embeddings to Q and K, and writes the K/V blocks that attention reads. At 30,955 tokens this avoids a 604.6 MiB intermediate. Inputs below 13 rows keep the pinned MLX vector reduction. The original sampler, codebook QKV weights and W4A8 use their existing paths.
-- The M5 kernels combine full attention with its output gate for 64 query heads of width 128 sharing eight key and value heads. They pack the keys and values once per layer into 32-row blocks shared by eight query heads. Four SIMD groups cover 64 query rows of one head and read each 32-row block together into 16 KiB of threadgroup memory. The two device buffers together use 121 MiB for 30,955 tokens. Each block keeps the attention sinks, sums the denominator in groups of 16 keys and multiplies 32 values at a time. The result rounds to BF16 before the gate. When a routing head produces 16 output buffers, the mixer reads those buffers directly using the original restore indices.
+- The M5 kernels combine full attention with its output gate for 64 query heads of width 128 sharing eight key and value heads. They pack the keys and values once per layer into 32-row blocks shared by eight query heads. Four SIMD groups cover 64 query rows of one head and read each 32-row block together into 16 KiB of threadgroup memory. The two device buffers together use 121 MiB for 30,955 tokens. For full blocks the kernel loads K and V into registers before the reuse barrier and finds two row maxima before applying the positive score scale. The last partial block masks invalid scores first when taking the maximum. Each block keeps the attention sinks, sums the denominator in groups of 16 keys and multiplies 32 values at a time. The result rounds to BF16 before the gate. When a routing head produces 16 output buffers, the mixer reads those buffers directly using the original restore indices.
 - The stream and gate projections use the pinned MLX FP32 reduction order. For each block of up to 2,048 rows they preserve the split along the input dimension and send a one-row remainder back to MLX. The kernels depend on the M5 SIMD matrix layout and on `MLX_ENABLE_TF32=0`, set by both Nix packages and the development shell.
 - Residual streams and rotary normalisation use FP32 intermediates. Row blocks limit temporary memory and attention spans the full sequence. The decoder runs Turbo-VAED and EAR VAE in a separate process. The Metal decoder reads the twofold nearest-neighbour upsample directly inside the spatial convolution. It preserves the CPU order of FP32 multiply-adds. FFmpeg writes H.264 and stereo AAC.
+
+We compared individual changes on a 30,955-token denoising step. Each of four passes timed both versions on identical inputs at each layer. We reversed the order between passes. Each time is the mean of four sums over the indicated layers. All output words matched in every comparison, as did the final latent files.
+
+| Timed operation | Earlier version | New version | Time saved |
+| --- | ---: | ---: | ---: |
+| 36 whole routed layers with the three-stage expert kernel | 103.069 s | 98.054 s | 4.87% |
+| 36 fused QKV projections, normalisation and packing | 4.521 s | 3.855 s | 14.73% |
+| 40 attention calls from packed Q/K/V through gating with paired maxima and K/V preloading | 34.770 s | 34.118 s | 1.88% |
+
+The first row includes projection and attention. The remaining rows isolate those operations. QKV took 5.87% less time with separate kernels first and 23.14% less with fusion first. The timings overlap and cannot be added.
+
+In two separate pairs of complete sampler processes, fusing QKV took 1.94% longer in one order and 5.73% less in the reverse order. The four unchanged outer layers moved in the same direction as the 36 routed layers in each pair. The whole-step effect remains uncertain.
 
 For prepared inputs, `nix run .#magi2 -- sample --model "$models/MAGI-2-INT4-ConvRot" --input conditions.safetensors --out latents.safetensors` skips Python. Use the same clip options as the input. Both files use contiguous F32 tensors.
 

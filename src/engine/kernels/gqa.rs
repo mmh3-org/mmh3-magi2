@@ -43,25 +43,46 @@ inline void attend_block(const thread vec<bfloat, 8> (&query)[8],
         mul_frag<true, bfloat, bfloat, float>(scores[0], scores[1], query[d], a, b);
     }
     float2 next = hi;
-    _Pragma("clang loop unroll(full)")
-    for (short r = 0; r < 2; ++r) {
-        float top = -3.402823466e+38f;
+    if constexpr (TAIL) {
+        _Pragma("clang loop unroll(full)")
+        for (short r = 0; r < 2; ++r) {
+            float top = -3.402823466e+38f;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 2; ++j) {
+                _Pragma("clang loop unroll(full)")
+                for (short i = 0; i < 4; ++i)
+                    scores[j][4 * r + i] *= scale;
+                if (valid < 32) {
+                    _Pragma("clang loop unroll(full)")
+                    for (short i = 0; i < 4; ++i)
+                        if (valid <= 16 * j + at.x + i)
+                            scores[j][4 * r + i] = -3.402823466e+38f;
+                }
+                top = max(top, max(max(scores[j][4 * r], scores[j][4 * r + 1]),
+                                   max(scores[j][4 * r + 2], scores[j][4 * r + 3])));
+            }
+            top = max(top, simd_shuffle_xor(top, ushort(1)));
+            next[r] = max(hi[r], max(top, simd_shuffle_xor(top, ushort(8))));
+        }
+    } else {
+        // Positive scaling preserves the maximum. Reducing the two rows together keeps
+        // both shuffle chains independent of the per-score multiplication.
+        float2 peak(-3.402823466e+38f);
         _Pragma("clang loop unroll(full)")
         for (short j = 0; j < 2; ++j) {
             _Pragma("clang loop unroll(full)")
             for (short i = 0; i < 4; ++i)
-                scores[j][4 * r + i] *= scale;
-            if (valid < 32) {
-                _Pragma("clang loop unroll(full)")
-                for (short i = 0; i < 4; ++i)
-                    if (valid <= 16 * j + at.x + i)
-                        scores[j][4 * r + i] = -3.402823466e+38f;
-            }
-            top = max(top, max(max(scores[j][4 * r], scores[j][4 * r + 1]),
-                               max(scores[j][4 * r + 2], scores[j][4 * r + 3])));
+                peak = max(peak, float2(scores[j][i], scores[j][i + 4]));
         }
-        top = max(top, simd_shuffle_xor(top, ushort(1)));
-        next[r] = max(hi[r], max(top, simd_shuffle_xor(top, ushort(8))));
+        peak = max(peak, simd_shuffle_xor(peak, ushort(1)));
+        peak = max(peak, simd_shuffle_xor(peak, ushort(8)));
+        next = max(hi, peak * scale);
+        _Pragma("clang loop unroll(full)")
+        for (short j = 0; j < 2; ++j) {
+            _Pragma("clang loop unroll(full)")
+            for (short i = 0; i < 8; ++i)
+                scores[j][i] *= scale;
+        }
     }
     // Most key blocks leave both maxima unchanged. In that case the
     // scale is exactly one, including for the running denominator.
@@ -154,13 +175,21 @@ const GQA_CORE: &str = r#"
     threadgroup uint4 tile[1024];
     for (uint start = 0; start < count; start += 32) {
         const uint block = offset + start * 128;
-        // All four groups must finish reading the previous tile before any lane replaces it.
+        // Device reads can overlap the last value product. The shared tile cannot
+        // change until all four groups finish reading it.
+        uint4 next_k[4], next_v[4];
+        _Pragma("clang loop unroll(full)")
+        for (uint pass = 0; pass < 4; ++pass) {
+            const uint i = pass * 128 + thread_position_in_threadgroup.x;
+            next_k[pass] = ((const device uint4*)(k + block))[i];
+            next_v[pass] = ((const device uint4*)(v + block))[i];
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         _Pragma("clang loop unroll(full)")
         for (uint pass = 0; pass < 4; ++pass) {
             const uint i = pass * 128 + thread_position_in_threadgroup.x;
-            tile[i] = ((const device uint4*)(k + block))[i];
-            tile[512 + i] = ((const device uint4*)(v + block))[i];
+            tile[i] = next_k[pass];
+            tile[512 + i] = next_v[pass];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const threadgroup bfloat* key = (const threadgroup bfloat*)(tile + lane);
