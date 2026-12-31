@@ -461,6 +461,21 @@ impl Experts<'_> {
         prefetch: Option<PrefetchStream<'_>>,
     ) -> Result<Array> {
         let a = self.arch;
+        let (heads, d) = (a.heads as i32, a.expert_dim as i32);
+        let xh = x
+            .reshape(&[-1, heads, d])?
+            .transpose_axes(&[1, 0, 2])?
+            .contiguous()?;
+        let outputs = self.run_heads(&xh, prefetch)?;
+        Ok(ops::concatenate(&outputs, 1)?)
+    }
+
+    pub(super) fn run_heads(
+        &mut self,
+        xh: &Array,
+        prefetch: Option<PrefetchStream<'_>>,
+    ) -> Result<Vec<Array>> {
+        let a = self.arch;
         let (heads, experts, d) = (a.heads as i32, a.experts as i32, a.expert_dim as i32);
         let router = if self.precision.is_w4a8() {
             self.cache.bf16(self.weights, "mlp.moe_mlp.router.weight")?
@@ -473,12 +488,8 @@ impl Experts<'_> {
             .cache
             .float(self.weights, "mlp.moe_mlp.router.expert_bias")?
             .reshape(&[heads, 1, experts])?;
-        let xh = x
-            .reshape(&[-1, heads, d])?
-            .transpose_axes(&[1, 0, 2])?
-            .contiguous()?;
         let (all_ids, all_probs) =
-            route_batched(&xh, &router, &bias, a.top_k as i32, prefetch.is_some())?;
+            route_batched(xh, &router, &bias, a.top_k as i32, prefetch.is_some())?;
         all_ids.eval()?;
         let ids_slice = all_ids.try_as_slice::<u32>()?;
         let per_head_ids = ids_slice.len() / a.heads;
@@ -532,8 +543,7 @@ impl Experts<'_> {
             plans.into_iter().map(Option::unwrap).unzip();
 
         if let Some(stream) = prefetch {
-            let outputs = self.run_prefetched(&xh, &all_probs, &plans, &head_tiles, stream)?;
-            return Ok(ops::concatenate(&outputs, 1)?);
+            return self.run_prefetched(xh, &all_probs, &plans, &head_tiles, stream);
         }
 
         let mut outputs: Vec<Array> = Vec::with_capacity(a.heads);
@@ -595,7 +605,7 @@ impl Experts<'_> {
             }
             Ok(())
         })?;
-        Ok(ops::concatenate(&outputs, 1)?)
+        Ok(outputs)
     }
 }
 

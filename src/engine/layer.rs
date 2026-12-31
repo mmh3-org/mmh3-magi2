@@ -589,7 +589,7 @@ impl Layer<'_> {
         Ok(ops::concatenate(&parts, 0)?)
     }
 
-    fn experts(&mut self, split: &Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
+    fn expert_bank(&mut self) -> super::moe::Experts<'_> {
         super::moe::Experts {
             arch: self.arch,
             batch: self.batch,
@@ -597,7 +597,74 @@ impl Layer<'_> {
             cache: self.cache,
             precision: &self.seq.precision,
         }
-        .run_with_prefetch(split, prefetch)
+    }
+
+    fn experts(&mut self, split: &Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
+        self.expert_bank().run_with_prefetch(split, prefetch)
+    }
+
+    fn mlp_batch(&self, stream: Option<&PrefetchStream<'_>>) -> Option<super::kernels::mlp::Batch> {
+        let arch = self.arch;
+        if self.seq.original
+            || arch.hidden != 6144
+            || arch.heads != 16
+            || arch.expert_dim != 512
+            || arch.expert_hidden != 2048
+            || !stream.is_some_and(|s| !s.pool.is_codebook())
+            || [
+                "mlp.split_linear",
+                "mlp.shared_gate_up_proj",
+                "mlp.modality_gate_up_proj",
+                "mlp.merge_linear",
+                "mlp.shared_down_proj",
+                "mlp.modality_down_proj",
+            ]
+            .iter()
+            .any(|key| self.weights.has_codebook(key))
+        {
+            return None;
+        }
+        super::kernels::mlp::Batch::new(self.seq.sizes)
+    }
+
+    fn signed_mlp(
+        &mut self,
+        x: &Array,
+        rot: &Rotation,
+        batch: super::kernels::mlp::Batch,
+        prefetch: Option<PrefetchStream<'_>>,
+    ) -> Result<Array> {
+        let [heads, shared, modality] = {
+            let split = self
+                .cache
+                .dense_matrix(&self.weights, "mlp.split_linear", 0..8192)?;
+            let common =
+                self.cache
+                    .dense_matrix(&self.weights, "mlp.shared_gate_up_proj", 0..4096)?;
+            let specific =
+                self.cache
+                    .dense_matrix(&self.weights, "mlp.modality_gate_up_proj", 0..12288)?;
+            batch.split(&rot.apply(x)?, [&split, &common, &specific])?
+        };
+        let mixed = self.expert_bank().run_heads(&heads, prefetch)?;
+        drop(heads);
+        let merge = self
+            .cache
+            .dense_matrix(&self.weights, "mlp.merge_linear", 0..6144)?;
+        let common = self
+            .cache
+            .dense_matrix(&self.weights, "mlp.shared_down_proj", 0..6144)?;
+        let specific =
+            self.cache
+                .dense_matrix(&self.weights, "mlp.modality_down_proj", 0..18432)?;
+        batch.merge(
+            [
+                &batch.rotate(&mixed)?,
+                &rot.apply(&shared)?,
+                &rot.apply(&modality)?,
+            ],
+            [&merge, &common, &specific],
+        )
     }
 
     fn mlp(&mut self, input: &Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
@@ -605,6 +672,9 @@ impl Layer<'_> {
         if let Precision::Reference(rot) = &self.seq.precision {
             if !self.routed {
                 return self.reference_ff(rot, "", &x, 3, self.arch.dense);
+            }
+            if let Some(batch) = self.mlp_batch(prefetch.as_ref()) {
+                return self.signed_mlp(&x, rot, batch, prefetch);
             }
             let split = self.project("mlp.split_linear", &x)?;
             let routed = self.experts(&split, prefetch)?;

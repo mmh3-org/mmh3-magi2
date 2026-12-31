@@ -58,6 +58,7 @@ runCommand "magi2-verify-routes"
       buckets dispatch dispatch_windows group_bounds routing_is_lossless batch_size_preserves_restore
     verify_crate magi2_tiles ${source}/tiles.rs tiles.json \
       plan_tiles band_swizzle band_unswizzle band_swizzle_is_bijection projection_matrix_rows gate_partitions stream_projection_splits narrow_bank restore_bank_matches_concatenation \
+      mlp_matrix_rows mlp_projection_tail mlp_modality_row mlp_column_slot mlp_grid_bounds mlp_rotated_columns \
       qkv_matrix_rows qkv_grid_threads qkv_single_partition qkv_tile_writer qkv_packed_cell qkv_head_offsets \
       attention_bank_elements attention_head_group attention_query_tile attention_shared_fragment attention_reads_the_written_cell attention_covers_the_block \
       rotation_fragment_sign rotation_column_pair rotation_tile_writer rotation_tile_reader expert_band_offsets expert_down_writer rotation_column_layout

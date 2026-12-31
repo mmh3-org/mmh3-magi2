@@ -2,6 +2,7 @@
 
 mod expert;
 mod gqa;
+pub(super) mod mlp;
 pub(super) mod projections;
 mod qkv;
 pub(super) use crate::engine::tiles::MAX_ATTENTION_ROWS;
@@ -2222,7 +2223,7 @@ pub fn mpp_attn_i8qk_gqa8_gated(
 mod tests {
     use super::*;
 
-    fn fixture(shape: &[i32], seed: u64) -> Array {
+    pub(super) fn fixture(shape: &[i32], seed: u64) -> Array {
         let mut state = seed;
         let values: Vec<f32> = (0..shape.iter().product::<i32>())
             .map(|_| {
@@ -2235,7 +2236,7 @@ mod tests {
         Array::from_slice(&values, shape)
     }
 
-    fn exact(actual: &Array, expected: &Array) -> Result<()> {
+    pub(super) fn exact(actual: &Array, expected: &Array) -> Result<()> {
         assert_eq!(actual.shape(), expected.shape());
         assert_eq!(actual.dtype(), expected.dtype());
         let mismatch = match actual.dtype() {

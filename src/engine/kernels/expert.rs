@@ -171,18 +171,18 @@ impl<'a> ExpertWindow<'a> {
     }
 }
 
-const HEADER: &str = r#"
+pub(super) const HEADER: &str = r#"
 inline bool flip_fragment(uint k, uint col) {
     const uint mask = k ^ col;
     return ((mask & 48) == 48) != ((mask & 192) == 192);
 }
 
-inline uint fragment_index(uint col, uint page, uint lane) {
-    return (col * 2 + page) * 32 + lane;
+inline uint fragment_index(uint col, uint page, uint lane, uint pages) {
+    return (col * pages + page) * 32 + lane;
 }
 
 inline void rotate_pair(const threadgroup uint4* input, thread vec<float, 8> (&acc)[2],
-                         uint page, uint col, uint lane, short2 at) {
+                         uint page, uint col, uint lane, short2 at, uint pages) {
     vec<bfloat, 8> base;
     _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 2; ++i) {
         _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j) {
@@ -204,7 +204,7 @@ inline void rotate_pair(const threadgroup uint4* input, thread vec<float, 8> (&a
             remove_addrspace_t<decltype(left)>, remove_addrspace_t<decltype(right)>, float>();
         _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 2; ++i) {
             const ushort d = k + 16 * i;
-            const auto f = as_type<vec<bfloat, 8>>(input[fragment_index(d / 16, page, lane)]);
+            const auto f = as_type<vec<bfloat, 8>>(input[fragment_index(d / 16, page, lane, pages)]);
             _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j) left[8 * i + j] = f[j];
             const bool neg = flip_fragment(d, col);
             _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j)
@@ -218,7 +218,7 @@ inline void rotate_pair(const threadgroup uint4* input, thread vec<float, 8> (&a
         acc[1][j] = col >= 128 ? -acc[0][j] : acc[0][j];
 
     _Pragma("clang loop unroll(full)") for (ushort k = 128; k < 256; k += 16) {
-        const auto left = as_type<vec<bfloat, 8>>(input[fragment_index(k / 16, page, lane)]);
+        const auto left = as_type<vec<bfloat, 8>>(input[fragment_index(k / 16, page, lane, pages)]);
         vec<bfloat, 8> right[2];
         _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
             const bool neg = flip_fragment(k, col + 64 * n);
@@ -325,7 +325,7 @@ const BODY: &str = r#"
             if constexpr (GATE)
                 emit_fragment(out, value, begin + 16 * m + at.y, end, band + sg * 16 + at.x, OUT);
             else
-                activated[fragment_index(sg, m, lane)] = as_type<uint4>(value);
+                activated[fragment_index(sg, m, lane, 2)] = as_type<uint4>(value);
         }
         if constexpr (GATE) continue;
         // This also ends all reads of the previous rotated bank before we reuse it.
@@ -333,14 +333,14 @@ const BODY: &str = r#"
         const uint page = sg / 8;
         const uint part = (sg % 8) / 4 * 8 + sg % 4;
         vec<float, 8> pair[2];
-        rotate_pair(activated, pair, page, part * 16, lane, at);
+        rotate_pair(activated, pair, page, part * 16, lane, at, 2);
         _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
             const auto value = rotated_fragment(pair[n]);
             const uint col = part + 4 * n;
             if constexpr (ROTATED)
                 emit_fragment(out, value, begin + 16 * page + at.y, end, band + col * 16 + at.x, OUT);
             else
-                rotated[fragment_index(col, page, lane)] = as_type<uint4>(value);
+                rotated[fragment_index(col, page, lane, 2)] = as_type<uint4>(value);
         }
         // No group may start the next band while a neighbour still reads the activations.
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -350,7 +350,7 @@ const BODY: &str = r#"
             vec<bfloat, 8> right[2];
             weight_pair<CODEBOOK, 2048, 16>(wd, down_row, band + k + at.x, down_scale, right);
             _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
-                const auto left = as_type<vec<bfloat, 8>>(rotated[fragment_index(k / 16, m, lane)]);
+                const auto left = as_type<vec<bfloat, 8>>(rotated[fragment_index(k / 16, m, lane, 2)]);
                 mul_frag<true, bfloat, bfloat, float>(down[m][0], down[m][1], left, right[0], right[1]);
             }
         }
@@ -389,13 +389,13 @@ pub(super) fn rotate_expert(x: &Array) -> Result<Array> {
             const size_t offset = size_t(row) * 2048 + band + sg * 16 + at.x;
             for (ushort j = 0; j < 4; ++j) value[4 * r + j] = x[offset + j];
         }
-        local[fragment_index(sg, m, lane)] = as_type<uint4>(value);
+        local[fragment_index(sg, m, lane, 2)] = as_type<uint4>(value);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint page = sg / 8;
     const uint part = (sg % 8) / 4 * 8 + sg % 4;
     vec<float, 8> pair[2];
-    rotate_pair(local, pair, page, part * 16, lane, at);
+    rotate_pair(local, pair, page, part * 16, lane, at, 2);
     for (ushort i = 0; i < 2; ++i) {
         const auto value = rotated_fragment(pair[i]);
         emit_fragment(out, value, begin + 16 * page + at.y, end, band + (part + 4 * i) * 16 + at.x, 2048);

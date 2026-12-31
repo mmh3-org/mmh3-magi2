@@ -920,6 +920,110 @@ verus! {
     }
 }
 
+// MLX splits the 4096-column gate product across K for 64 rows or fewer.
+// The 2048-row schedule applies to the whole input and each modality separately.
+#[cfg_attr(verus_keep_ghost, verus_spec(eligible =>
+    ensures eligible == (0 < rows <= 262143 && (rows % 2048 == 0 || rows % 2048 >= 65)),
+))]
+pub(crate) const fn mlp_matrix_rows(rows: i32) -> bool {
+    if rows <= 0 || rows > i32::MAX / 8192 {
+        return false;
+    }
+    let tail = rows % (PROJECTION_ROWS as i32);
+    tail == 0 || tail >= 65
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    proof fn mlp_projection_tail(rows: int, first: int)
+        requires
+            0 < rows <= 262143,
+            rows % 2048 == 0 || rows % 2048 >= 65,
+            0 <= first < rows,
+            first % 2048 == 0,
+        ensures ({
+            let m = if first + 2048 <= rows {2048int} else {rows-first};
+            &&& 65 <= m <= 2048
+            &&& 512int / (((m+31)/32)*128) <= 1
+            &&& 512int / (((m+31)/32)*192) <= 1
+            &&& 512int / (((rows+31)/32)*256) <= 1
+        }),
+    {
+        let m = if first + 2048 <= rows {2048int} else {rows-first};
+        if rows-first < 2048 {
+            assert((rows-first)%2048 == rows%2048);
+        }
+        assert(65 <= m <= rows);
+        let groups = (m+31)/32;
+        let total = (rows+31)/32;
+        assert(groups >= 3 && total >= groups);
+        assert(512int/(groups*128)<=1) by (nonlinear_arith) requires groups>=3;
+        assert(512int/(groups*192)<=1) by (nonlinear_arith) requires groups>=3;
+        assert(512int/(total*256)<=1) by (nonlinear_arith) requires total>=3;
+    }
+
+    proof fn mlp_modality_row(start:int, len:int, row:int, previous_tiles:int, other:int)
+        requires
+            0 <= start, 0 < len, start+len <= 262143,
+            start <= row < start + len, 0 <= previous_tiles,
+        ensures ({
+            let slot = previous_tiles + (row-start)/32;
+            let first = start + (slot-previous_tiles)*32;
+            &&& previous_tiles <= slot < previous_tiles+(len+31)/32
+            &&& start <= first <= row < first + 32
+            &&& row == first + (row-start)%32
+            &&& (start+32*other <= row < start+32*other+32)
+                    ==> previous_tiles+other == slot
+        }),
+    {
+        if start+32*other <= row < start+32*other+32 {
+            assert(other == (row-start)/32);
+        }
+    }
+
+    proof fn mlp_column_slot(slot:int, group:int)
+        requires 0<=slot<128, 0<=group<4,
+        ensures ({
+            let part=slot%4;
+            let unit=if part<2 {slot/2 + part} else {slot/4};
+            let index=unit*4+group;
+            if part<2 {
+                &&& 0<=index<256
+                &&& 4*(unit/2) + unit%2 == slot
+                &&& 0<=index*32/512<16
+                &&& (index*32)%512+32<=512
+            } else {
+                &&& 0<=index<128
+                &&& unit*4+part==slot
+                &&& 0<=index*16 && index*16+16<=2048
+            }
+        }),
+    {}
+
+    proof fn mlp_grid_bounds(video:int,audio:int,text:int)
+        requires 65<=video, 65<=audio, 65<=text, video+audio+text<=262143,
+        ensures ({
+            let tiles=(video+31)/32+(audio+31)/32+(text+31)/32;
+            let rows=video+audio+text;
+            &&& 0<tiles*128*128<=i32::MAX
+            &&& 0<tiles*48*128<=i32::MAX
+            &&& 0<((rows+15)/16)*32*256<=i32::MAX
+            &&& 0<rows*8192<=i32::MAX
+        }),
+    {}
+
+    proof fn mlp_rotated_columns(sg:int, half:int, lane:int)
+        requires 0<=sg<8, 0<=half<2, 0<=lane<32,
+        ensures ({
+            let col=(sg/4)*8+sg%4+half*4;
+            &&& 0<=col<16
+            &&& (col/8)*4+col%4==sg
+            &&& (col/4)%2==half
+            &&& 0<=col*32+lane<512
+        }),
+    {}
+}
+
 #[cfg(test)]
 mod projection_tests {
     use super::{PROJECTION_ROWS, gate_partitions, projection_matrix_rows};
