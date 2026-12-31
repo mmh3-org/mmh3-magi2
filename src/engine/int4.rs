@@ -53,14 +53,19 @@ impl<'a> Weights<'a> {
         self.read_matrix(key, range)?.upload()
     }
 
+    pub(super) fn has_codebook(&self, key: &str) -> bool {
+        self.shard
+            .contains(&format!("{}{key}.weight_codebook", self.prefix))
+    }
+
     pub(super) fn read_matrix(&self, key: &str, range: Range<usize>) -> Result<Packed> {
         let name = format!("{}{key}.weight", self.prefix);
         let shape = self.shard.shape(&name)?;
         let mut d = dims(shape);
         d[0] = range.len() as i32;
         let words = self.shard.words(&name, range.clone())?;
-        let book = format!("{name}_codebook");
-        if self.shard.contains(&book) {
+        if self.has_codebook(key) {
+            let book = format!("{name}_codebook");
             let levels = self.shard.floats(&book, 0..16)?;
             let channel = self
                 .shard
@@ -591,8 +596,8 @@ pub fn swiglu(pair: &Array) -> Result<Array> {
 /// Compact signed INT4 stored in RAM; executes via Metal 4 MPP W4A8 or BF16 matmul fallback.
 #[derive(Clone)]
 pub struct DenseInt4 {
-    codes: Array,
-    scales: Array,
+    pub(super) codes: Array,
+    pub(super) scales: Array,
 }
 
 impl DenseInt4 {

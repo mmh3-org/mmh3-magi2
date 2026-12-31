@@ -271,16 +271,67 @@ impl Layer<'_> {
         self.linear(key, x, 1, rows)
     }
 
-    fn attention(&mut self, input: &Array) -> Result<Array> {
+    fn uses_gqa(&self, rows: i32) -> bool {
         let a = self.arch;
+        !self.seq.original
+            && !self.seq.precision.is_w4a8()
+            && (9..=super::kernels::MAX_ATTENTION_ROWS).contains(&rows)
+            && a.head_dim == 128
+            && a.query_heads == 64
+            && a.kv_heads == 8
+    }
+
+    fn packed_qkv(&mut self, x: &Array) -> Result<Option<super::kernels::PackedQkv>> {
+        let Precision::Reference(rot) = &self.seq.precision else {
+            return Ok(None);
+        };
+        let key = "attention.linear_qkv";
+        if !self.routed
+            || !self.uses_gqa(x.shape()[0])
+            || self.arch.hidden != 6144
+            || !super::tiles::qkv_matrix_rows(x.shape()[0])
+            || self.weights.has_codebook(key)
+        {
+            return Ok(None);
+        }
+        let matrix = self.cache.dense_matrix(&self.weights, key, 0..10240)?;
+        let qw = self.cache.float(&self.weights, "attention.q_norm.weight")?;
+        let kw = self.cache.float(&self.weights, "attention.k_norm.weight")?;
+        let rotated = rot.apply(x)?;
+        Ok(Some(super::kernels::project_qkv(
+            &rotated,
+            &matrix,
+            &qw,
+            &kw,
+            &self.seq.sine,
+            &self.seq.cosine,
+        )?))
+    }
+
+    fn attention(&mut self, input: &Array) -> Result<Array> {
         let x = self.normalise("attention.pre_norm.weight", input, Dtype::Bfloat16)?;
         let gate = ops::sigmoid(self.gate_projection("attention.linear_g.weight", &x, false)?)?;
+        let out = if let Some(qkv) = self.packed_qkv(&x)? {
+            qkv.attend(&self.cache.bf16(&self.weights, "attention.sinks")?, &gate)?
+        } else {
+            self.attention_from_heads(&x, &gate)?
+        };
+        self.linear(
+            "attention.linear_proj",
+            &out,
+            self.groups(),
+            self.arch.hidden,
+        )
+    }
+
+    fn attention_from_heads(&mut self, x: &Array, gate: &Array) -> Result<Array> {
+        let a = self.arch;
         let d = a.head_dim as i32;
         let q = (a.query_heads * a.head_dim) as i32;
         let kv = (a.kv_heads * a.head_dim) as i32;
         let values = self.linear(
             "attention.linear_qkv",
-            &x,
+            x,
             self.groups(),
             (q + 2 * kv) as usize,
         )?;
@@ -326,7 +377,7 @@ impl Layer<'_> {
             )?;
             let v_f16 = fused_v_head_f16(&values, q + kv, a.kv_heads as i32)?;
             let sinks = self.cache.float(&self.weights, "attention.sinks")?;
-            mpp_attn_i8qk_gqa8_gated(&q8, &k8, &v_f16, &qs, &ks, &sinks, &gate)?
+            mpp_attn_i8qk_gqa8_gated(&q8, &k8, &v_f16, &qs, &ks, &sinks, gate)?
         } else {
             let (query, key, val) =
                 if !self.seq.original && d == 128 && self.seq.sine.shape()[2] == 48 {
@@ -388,14 +439,8 @@ impl Layer<'_> {
                     (layout(query)?, layout(key)?, layout(kv_v)?)
                 };
             let sinks = self.cache.bf16(&self.weights, "attention.sinks")?;
-            if !self.seq.original
-                && !self.seq.precision.is_w4a8()
-                && (9..=super::kernels::MAX_ATTENTION_ROWS).contains(&t_len)
-                && d == 128
-                && a.query_heads == 64
-                && a.kv_heads == 8
-            {
-                super::kernels::full_gqa(&query, &key, &val, &sinks, &gate)?
+            if self.uses_gqa(t_len) {
+                super::kernels::full_gqa(&query, &key, &val, &sinks, gate)?
             } else {
                 let mixed = fast::scaled_dot_product_attention(
                     query,
@@ -406,7 +451,7 @@ impl Layer<'_> {
                     &sinks,
                 )?;
                 if !self.seq.original && d == 128 {
-                    fused_attn_gate_transpose(&mixed, &gate)?
+                    fused_attn_gate_transpose(&mixed, gate)?
                 } else {
                     mixed
                         .index(0)
@@ -418,7 +463,7 @@ impl Layer<'_> {
                 }
             }
         };
-        self.linear("attention.linear_proj", &out, self.groups(), a.hidden)
+        Ok(out)
     }
 
     fn reference_ff(

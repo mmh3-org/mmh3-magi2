@@ -239,6 +239,78 @@ thread_local! {
     ).expect("MAGI-2 BF16 attention");
 }
 
+pub(super) fn attention_bank(rows: i32) -> MetalKernelOutput {
+    MetalKernelOutput {
+        shape: vec![attention_bank_elements(rows)],
+        dtype: Dtype::Bfloat16,
+    }
+}
+
+pub(in crate::engine) struct PackedQkv {
+    pub(super) query: Array,
+    pub(super) key: Array,
+    pub(super) value: Array,
+}
+
+impl PackedQkv {
+    pub(super) fn from_heads(q: &Array, k: &Array, v: &Array) -> Result<Self> {
+        let [1, 64, t, 128] = *q.shape() else {
+            anyhow::bail!("expected 64 query heads of width 128")
+        };
+        ensure!(
+            (9..=MAX_ATTENTION_ROWS).contains(&t)
+                && k.shape() == [1, 8, t, 128]
+                && v.shape() == k.shape()
+                && [k, v].iter().all(|x| x.dtype() == Dtype::Bfloat16)
+        );
+        let packed = PACK_KV.with(|kernel| unsafe {
+            kernel.apply(
+                &[k, v],
+                &[attention_bank(t), attention_bank(t)],
+                (attention_bank_elements(t) / 8, 1, 1),
+                (256, 1, 1),
+                MetalKernelApplyOptions::default(),
+            )
+        })?;
+        let [key, value] = packed
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("expected two attention banks"))?;
+        Ok(Self {
+            query: q.clone(),
+            key,
+            value,
+        })
+    }
+
+    pub(in crate::engine) fn attend(&self, sinks: &Array, gate: &Array) -> Result<Array> {
+        let Self { query, key, value } = self;
+        let [1, 64, t, 128] = *query.shape() else {
+            anyhow::bail!("expected 64 query heads of width 128")
+        };
+        ensure!((9..=MAX_ATTENTION_ROWS).contains(&t));
+        ensure!(key.shape() == [attention_bank_elements(t)] && value.shape() == key.shape());
+        ensure!(sinks.size() == 64 && gate.shape() == [t, 64] && gate.dtype() == Dtype::Float32);
+        ensure!(
+            [query, key, value, sinks]
+                .iter()
+                .all(|x| x.dtype() == Dtype::Bfloat16)
+        );
+        let mut output = GATED_FULL.with(|kernel| unsafe {
+            kernel.apply(
+                &[query, key, value, sinks, gate],
+                &[MetalKernelOutput {
+                    shape: vec![t, 8192],
+                    dtype: Dtype::Bfloat16,
+                }],
+                (128, (t + 63) / 64, 64),
+                (128, 1, 1),
+                MetalKernelApplyOptions::default(),
+            )
+        })?;
+        Ok(output.remove(0))
+    }
+}
+
 pub(in crate::engine) fn full_gqa(
     q: &Array,
     k: &Array,
@@ -246,46 +318,5 @@ pub(in crate::engine) fn full_gqa(
     sinks: &Array,
     gate: &Array,
 ) -> Result<Array> {
-    let [1, 64, t, 128] = *q.shape() else {
-        anyhow::bail!("expected 64 query heads of width 128")
-    };
-    ensure!(
-        (9..=MAX_ATTENTION_ROWS).contains(&t)
-            && k.shape() == [1, 8, t, 128]
-            && v.shape() == k.shape()
-    );
-    ensure!(sinks.size() == 64 && gate.shape() == [t, 64] && gate.dtype() == Dtype::Float32);
-    ensure!(
-        [q, k, v, sinks]
-            .iter()
-            .all(|x| x.dtype() == Dtype::Bfloat16)
-    );
-    // One lane writes eight BF16s per bank, including the masked tail.
-    let elements = attention_bank_elements(t);
-    let bank = || MetalKernelOutput {
-        shape: vec![elements],
-        dtype: Dtype::Bfloat16,
-    };
-    let packed = PACK_KV.with(|kernel| unsafe {
-        kernel.apply(
-            &[k, v],
-            &[bank(), bank()],
-            (elements / 8, 1, 1),
-            (256, 1, 1),
-            MetalKernelApplyOptions::default(),
-        )
-    })?;
-    let mut output = GATED_FULL.with(|kernel| unsafe {
-        kernel.apply(
-            &[q, &packed[0], &packed[1], sinks, gate],
-            &[MetalKernelOutput {
-                shape: vec![t, 8192],
-                dtype: Dtype::Bfloat16,
-            }],
-            (128, (t + 63) / 64, 64),
-            (128, 1, 1),
-            MetalKernelApplyOptions::default(),
-        )
-    })?;
-    Ok(output.remove(0))
+    PackedQkv::from_heads(q, k, v)?.attend(sinks, gate)
 }

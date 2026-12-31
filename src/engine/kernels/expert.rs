@@ -97,7 +97,7 @@ impl<'a> ExpertWindow<'a> {
                 &["out"],
                 BODY,
                 MetalKernelOptions {
-                    header: [MPP_HEADER, HEADER].concat(),
+                    header: [MPP_HEADER, super::WEIGHT_PAIR, HEADER].concat(),
                     ensure_row_contiguous: true,
                     atomic_outputs: false,
                 },
@@ -250,40 +250,6 @@ inline void emit_fragment(device bfloat* out, const thread vec<bfloat, 8>& value
     }
 }
 
-template <bool Book, typename Weight>
-inline bfloat4 expert_weights(const device Weight* w, uint offset, float scale) {
-    float4 q;
-    if constexpr (Book) {
-        q = float4(((const device char4*)w)[offset / 4]);
-    } else {
-        const ushort raw = ((const device ushort*)w)[offset / 4];
-        q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
-    }
-    return bfloat4(q * scale);
-}
-
-template <bool Book, uint Width, uint Stride, typename Weight>
-inline void expert_pair(const device Weight* w, uint row, uint col,
-                        const thread float (&scales)[4], thread vec<bfloat, 8> (&right)[2]) {
-    _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
-        _Pragma("clang loop unroll(full)") for (ushort r = 0; r < 2; ++r) {
-            const uint pos = (row + n * Stride + r * 8) * Width + col;
-            const bfloat4 value = expert_weights<Book>(w, pos, scales[2 * n + r]);
-            _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j)
-                right[n][4 * r + j] = value[j];
-        }
-    }
-}
-
-template <bool Book, uint Stride>
-inline void channel_scales(const device float* s, uint row, thread float (&scales)[4]) {
-    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 4; ++i) {
-        const float scale = s[row + (i >> 1) * Stride + (i & 1) * 8];
-        // Codebook levels keep the FP32 channel scale until after multiplication.
-        scales[i] = Book ? scale : float(bfloat(scale));
-    }
-}
-
 inline vec<bfloat, 8> expert_activation(const thread vec<float, 8> (&acc)[2]) {
     vec<bfloat, 8> up;
     _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j) {
@@ -343,7 +309,7 @@ const BODY: &str = r#"
         _Pragma("clang loop unroll_count(2)")
         for (uint k = 0; k < 512; k += 16) {
             vec<bfloat, 8> right[2];
-            expert_pair<CODEBOOK, 512, 2048>(wu, row, k + at.x, scale, right);
+            weight_pair<CODEBOOK, 512, 2048>(wu, row, k + at.x, scale, right);
             _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
                 vec<bfloat, 8> left;
                 _Pragma("clang loop unroll(full)") for (ushort r = 0; r < 2; ++r) {
@@ -382,7 +348,7 @@ const BODY: &str = r#"
         _Pragma("clang loop unroll_count(2)")
         for (uint k = 0; k < 256; k += 16) {
             vec<bfloat, 8> right[2];
-            expert_pair<CODEBOOK, 2048, 16>(wd, down_row, band + k + at.x, down_scale, right);
+            weight_pair<CODEBOOK, 2048, 16>(wd, down_row, band + k + at.x, down_scale, right);
             _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
                 const auto left = as_type<vec<bfloat, 8>>(rotated[fragment_index(k / 16, m, lane)]);
                 mul_frag<true, bfloat, bfloat, float>(down[m][0], down[m][1], left, right[0], right[1]);
@@ -436,7 +402,7 @@ pub(super) fn rotate_expert(x: &Array) -> Result<Array> {
     }
 "#,
             MetalKernelOptions {
-                header: [MPP_HEADER, HEADER].concat(),
+                header: [MPP_HEADER, super::WEIGHT_PAIR, HEADER].concat(),
                 ensure_row_contiguous: true,
                 atomic_outputs: false,
             },

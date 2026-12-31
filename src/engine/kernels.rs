@@ -3,9 +3,11 @@
 mod expert;
 mod gqa;
 pub(super) mod projections;
+mod qkv;
 pub(super) use crate::engine::tiles::MAX_ATTENTION_ROWS;
 pub(crate) use expert::{ExpertProjection, ExpertWindow};
-pub(super) use gqa::full_gqa;
+pub(super) use gqa::{PackedQkv, full_gqa};
+pub(super) use qkv::project_qkv;
 
 use anyhow::{Context, Result, ensure};
 use mlx_rs::{
@@ -388,22 +390,16 @@ const FUSED_MOE_RESTORE_MIX_SRC: &str = r#"
     *(device bfloat4*)(out + size_t(t) * size_t(D) + col) = bfloat4(acc);
 "#;
 
-const FUSED_QKV_NORM_ROPE_SRC: &str = r#"
-    uint gid_x = thread_position_in_grid.x;
-    uint t = thread_position_in_grid.y;
-    uint h = gid_x >> 5;
-    uint lane = gid_x & 31;
-    uint T = uint(values_shape[0]);
-    uint stride = uint(values_shape[1]);
-    bfloat4 raw = *(const device bfloat4*)(values + size_t(t) * size_t(stride) + size_t(COL_OFFSET) + size_t(h) * 128 + lane * 4);
+const QKV_NORM: &str = r#"
+inline bfloat4 normalise_head(bfloat4 raw, const device float* weight, const device float* sine,
+                              const device float* cosine, uint t, uint lane) {
     float4 v = float4(raw);
     // Preserve the FP32 roundings between MLX RMS normalisation, scaling and RoPE.
     float sum = 0;
     for (int i = 0; i < 4; i++) sum += v[i] * v[i];
     float ss = simd_sum(sum);
     float inv = metal::precise::rsqrt(ss * (1.0f / 128.0f) + 1e-6f);
-    uint g = (int(t) < S0) ? 0u : ((int(t) < S1) ? 1u : 2u);
-    float4 w = *(const device float4*)(weight + size_t(g) * 128 + lane * 4);
+    float4 w = *(const device float4*)(weight + lane * 4);
     volatile float4 n = v * inv;
     v = n * w;
 
@@ -429,7 +425,21 @@ const FUSED_QKV_NORM_ROPE_SRC: &str = r#"
         volatile float4 b = pv * s;
         res = a + b;
     }
-    *(device bfloat4*)(out + (size_t(h) * size_t(T) + size_t(t)) * 128 + lane * 4) = bfloat4(res);
+    return bfloat4(res);
+}
+"#;
+
+const FUSED_QKV_NORM_ROPE_SRC: &str = r#"
+    uint gid_x = thread_position_in_grid.x;
+    uint t = thread_position_in_grid.y;
+    uint h = gid_x >> 5;
+    uint lane = gid_x & 31;
+    uint T = uint(values_shape[0]);
+    uint stride = uint(values_shape[1]);
+    bfloat4 raw = *(const device bfloat4*)(values + size_t(t) * size_t(stride) + size_t(COL_OFFSET) + size_t(h) * 128 + lane * 4);
+    uint g = (int(t) < S0) ? 0u : ((int(t) < S1) ? 1u : 2u);
+    *(device bfloat4*)(out + (size_t(h) * size_t(T) + size_t(t)) * 128 + lane * 4) =
+        normalise_head(raw, weight + size_t(g) * 128, sine, cosine, t, lane);
 "#;
 
 const FUSED_ATTN_GATE_TRANSPOSE_SRC: &str = r#"
@@ -715,6 +725,42 @@ const FUSED_V_HEAD_F16_SRC: &str = r#"
     uint stride = uint(values_shape[1]);
     bfloat4 raw = *(const device bfloat4*)(values + size_t(t) * size_t(stride) + size_t(COL_OFFSET) + size_t(h) * 128 + lane * 4);
     *(device half4*)(out + (size_t(h) * size_t(T) + size_t(t)) * 128 + lane * 4) = half4(float4(raw));
+"#;
+
+const WEIGHT_PAIR: &str = r#"
+template <bool Book, typename Weight>
+inline bfloat4 convrot_values(const device Weight* w, uint offset, float scale) {
+    float4 q;
+    if constexpr (Book) {
+        q = float4(((const device char4*)w)[offset / 4]);
+    } else {
+        const ushort raw = ((const device ushort*)w)[offset / 4];
+        q = float4((ushort4(raw ^ 0x8888) >> ushort4(0, 4, 8, 12)) & 15) - 8.0f;
+    }
+    return bfloat4(q * scale);
+}
+
+template <bool Book, uint Width, uint Stride, typename Weight>
+inline void weight_pair(const device Weight* w, uint row, uint col,
+                        const thread float (&scales)[4], thread vec<bfloat, 8> (&right)[2]) {
+    _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
+        _Pragma("clang loop unroll(full)") for (ushort r = 0; r < 2; ++r) {
+            const uint pos = (row + n * Stride + r * 8) * Width + col;
+            const bfloat4 value = convrot_values<Book>(w, pos, scales[2 * n + r]);
+            _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j)
+                right[n][4 * r + j] = value[j];
+        }
+    }
+}
+
+template <bool Book, uint Stride>
+inline void channel_scales(const device float* s, uint row, thread float (&scales)[4]) {
+    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 4; ++i) {
+        const float scale = s[row + (i >> 1) * Stride + (i & 1) * 8];
+        // Codebook levels keep the FP32 channel scale until after multiplication.
+        scales[i] = Book ? scale : float(bfloat(scale));
+    }
+}
 "#;
 
 const MPP_HEADER: &str = r#"
@@ -1376,7 +1422,7 @@ thread_local! {
         &["out"],
         FUSED_QKV_NORM_ROPE_SRC,
         MetalKernelOptions {
-            header: String::new(),
+            header: QKV_NORM.to_owned(),
             ensure_row_contiguous: true,
             atomic_outputs: false,
         },
@@ -2450,6 +2496,69 @@ mod tests {
             exact(&mix_sixteen(&parts, &restore, &weights)?, &expected)?;
             let short = Array::from_slice(&[0u32; 8], &[1, 8]);
             assert!(mix_sixteen(&parts, &short, &fixture(&[1, 8], 17)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn qkv_matches_separate_projections_and_zeroes_the_packed_tail() -> Result<()> {
+        use crate::engine::int4::{DenseInt4, Packed};
+        use mlx_rs::ops::indexing::IndexOp;
+
+        let words = (0..10240 * 768u32)
+            .map(|i| i.wrapping_mul(0x354b_8fad).rotate_left(i % 32))
+            .collect::<Vec<_>>();
+        let scales = (0..10240)
+            .map(|i| (i % 127 + 1) as f32 / 7001.)
+            .collect::<Vec<_>>();
+        let dense = DenseInt4 {
+            codes: Array::from_slice(&words, &[10240, 768]),
+            scales: Array::from_slice(&scales, &[10240]),
+        };
+        let affine = Packed::Signed {
+            words: words.into_iter().map(|w| w ^ 0x8888_8888).collect(),
+            scales,
+            shape: vec![10240, 6144 / 2],
+        }
+        .upload()?;
+        let qw = fixture(&[128], 37);
+        let kw = fixture(&[128], 97);
+        for rows in [12, 13, 31, 32, 33, 63, 64, 65, 127, 128, 129, 267] {
+            let x = fixture(&[rows, 6144], 89).as_dtype(Dtype::Bfloat16)?;
+            let sine = fixture(&[rows, 1, 48], 283);
+            let cosine = fixture(&[rows, 1, 48], 421);
+            let result = project_qkv(&x, &dense, &qw, &kw, &sine, &cosine);
+            if rows == 12 {
+                assert!(result.is_err());
+                continue;
+            }
+            let actual = result?;
+            let values = affine.forward(&x, None)?;
+            let q = fused_qkv_norm_rope(&values, &qw, &sine, &cosine, 0, 64, rows, rows)?;
+            let k = fused_qkv_norm_rope(&values, &kw, &sine, &cosine, 8192, 8, rows, rows)?;
+            let v = values
+                .index((.., 9216..))
+                .reshape(&[rows, 8, 128])?
+                .transpose_axes(&[1, 0, 2])?
+                .expand_dims(0)?;
+            let expected = PackedQkv::from_heads(&q, &k, &v)?;
+            exact(&actual.query, &expected.query)?;
+            exact(&actual.key, &expected.key)?;
+            exact(&actual.value, &expected.value)?;
+            if rows == 33 {
+                let sinks = fixture(&[64], 37).as_dtype(Dtype::Bfloat16)?;
+                let gate = fixture(&[rows, 64], 127);
+                exact(
+                    &actual.attend(&sinks, &gate)?,
+                    &expected.attend(&sinks, &gate)?,
+                )?;
+                assert!(project_qkv(&x, &dense, &qw.index(..127), &kw, &sine, &cosine).is_err());
+                assert!(project_qkv(&x, &dense, &qw, &kw, &sine.index(1..), &cosine).is_err());
+                assert!(
+                    project_qkv(&x.as_type::<f32>()?, &dense, &qw, &kw, &sine, &cosine).is_err()
+                );
+            }
         }
         Ok(())
     }

@@ -403,6 +403,111 @@ mod tests {
 pub const MAX_ATTENTION_ROWS: i32 = 524_287;
 const _: () = assert!(MAX_ATTENTION_ROWS as u32 == u32::MAX / (64 * 128));
 
+// MLX v0.32.2 on M5 Max uses a vector reduction below 13 rows for K=6144 and N=10240.
+#[cfg_attr(verus_keep_ghost, verus_spec(matrix =>
+    ensures matrix == (13 <= rows <= MAX_ATTENTION_ROWS),
+))]
+pub(crate) const fn qkv_matrix_rows(rows: i32) -> bool {
+    rows >= 13 && rows <= MAX_ATTENTION_ROWS
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(threads =>
+    requires 13 <= rows <= MAX_ATTENTION_ROWS,
+    ensures
+        0 < threads <= 167772160,
+        (threads as int) == ((rows as int + 31) / 32) * 80 * 128,
+        threads % 128 == 0,
+))]
+pub(crate) const fn qkv_grid_threads(rows: i32) -> i32 {
+    ((rows + 31) / 32) * 80 * 128
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    // The MLX split-K dispatcher targets 512 threadgroups. One row tile already uses 320.
+    proof fn qkv_single_partition(rows: int)
+        requires 13 <= rows <= MAX_ATTENTION_ROWS as int,
+        ensures 512int / (((rows + 31) / 32) * (10240int / 32)) <= 1,
+    {
+        let tiles = ((rows + 31) / 32) * 320;
+        assert(320 <= tiles);
+        assert(512int / tiles <= 1) by (nonlinear_arith) requires tiles >= 320;
+    }
+
+    #[verifier::bit_vector]
+    proof fn qkv_tile_writer(tid: u32, part: u32, row: u32, col: u32)
+        requires tid < 128u32, part < 8u32, row < 32u32, col < 32u32,
+        ensures ({
+            let lane = tid & 31u32;
+            let y = ((lane & 16u32) >> 2u32) | ((lane >> 1u32) & 3u32);
+            let x = (lane & 1u32) | ((lane >> 2u32) & 2u32);
+            let r = y + (part >> 2u32) * 16u32 + ((part >> 1u32) & 1u32) * 8u32;
+            let c = (tid >> 5u32) * 8u32 + (part & 1u32) * 4u32 + x;
+            let owner = ((col >> 3u32) << 5u32) | ((row & 4u32) << 2u32)
+                | ((col & 2u32) << 2u32) | ((row & 3u32) << 1u32) | (col & 1u32);
+            let item = ((row >> 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            &&& r < 32u32 && c < 32u32 && r * 32u32 + c < 1024u32
+            &&& owner < 128u32 && item < 8u32
+            &&& (r == row && c == col) <==> (tid == owner && part == item)
+        }),
+    {}
+
+    #[verifier::bit_vector]
+    proof fn qkv_packed_cell(row: u32, lane: u32, item: u32)
+        requires row < 32u32, lane < 32u32, item < 4u32,
+        ensures ({
+            let slot = (lane & 1u32) | ((row & 3u32) << 1u32) | ((lane & 2u32) << 2u32) | ((row & 4u32) << 2u32);
+            let pair = ((row >> 4u32) * 8u32 + (lane >> 2u32)) * 32u32 + slot;
+            let dst = (pair * 2u32 + ((row >> 3u32) & 1u32)) * 4u32 + item;
+            let col = (lane << 2u32) | item;
+            let read_lane = ((row & 4u32) << 2u32) | (col & 8u32)
+                | ((row & 3u32) << 1u32) | ((col >> 2u32) & 1u32);
+            let expected = ((row >> 4u32) << 11u32) | ((col >> 4u32) << 8u32)
+                | (read_lane << 3u32) | ((row & 8u32) >> 1u32) | (col & 3u32);
+            &&& col == lane * 4u32 + item && col < 128u32
+            &&& dst < 4096u32
+            &&& slot < 32u32 && pair < 512u32
+            &&& dst == expected
+        }),
+    {}
+
+    proof fn qkv_head_offsets(head: int, rows: int, tile: int, r: int, lane: int)
+        requires
+            0 <= head < 80, 13 <= rows <= MAX_ATTENTION_ROWS as int,
+            0 <= tile < (rows + 31) / 32, 0 <= r < 32, 0 <= lane < 32,
+        ensures ({
+            let t = tile * 32 + r;
+            let padded = ((rows + 31) / 32) * 32;
+            let half_tile = (head % 8) * (padded / 16) + t / 16;
+            &&& 0 <= t < padded <= 524288
+            &&& 0 <= (head * 128 + 127) * 6144 + 6143 < 10240 * 6144
+            &&& 0 <= half_tile < padded / 2
+            &&& half_tile == (head % 8) * (padded / 16) + tile * 2 + r / 16
+            &&& head < 64 && t < rows ==> (head * rows + t) * 32 + lane < rows * 2048
+        }),
+    {
+        let padded = ((rows + 31) / 32) * 32;
+        assert(0 <= (head % 8) * (padded / 16) <= 7 * (padded / 16)) by (nonlinear_arith)
+            requires 0 <= head % 8 < 8, 32 <= padded;
+        assert(head < 64 ==> head * rows <= 63 * rows) by (nonlinear_arith)
+            requires 0 <= head, 13 <= rows;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn qkv_keeps_vector_reductions_and_bounds_the_launch() {
+    for rows in [0, 1, 8, 9, 12, MAX_ATTENTION_ROWS + 1, i32::MAX] {
+        assert!(!qkv_matrix_rows(rows));
+    }
+    for rows in [13, 31, 32, 33, 65, 30955, MAX_ATTENTION_ROWS] {
+        assert!(qkv_matrix_rows(rows));
+        let blocks = (rows as u32).div_ceil(32);
+        assert_eq!(qkv_grid_threads(rows) as u32, blocks * 80 * 128);
+        assert_eq!(attention_bank_elements(rows) as u32, blocks * 8 * 4096);
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(elements =>
     requires 1 <= rows <= MAX_ATTENTION_ROWS,
     ensures
