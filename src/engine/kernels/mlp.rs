@@ -301,7 +301,7 @@ const ROTATE_HEADS: &str = r#"
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint part = (sg / 4) * 8 + (sg % 4);
     vec<float, 8> pair[2];
-    rotate_pair(bank, pair, 0, part * 16, lane, at, 1);
+    rotate_pair(bank, pair, 0, part * 16, lane, 1);
     _Pragma("clang loop unroll(full)") for (ushort r = 0; r < 2; ++r) {
         const auto value = rotated_fragment(pair[r]);
         const uint col = 256 * block + (part + 4 * r) * 16 + at.x;

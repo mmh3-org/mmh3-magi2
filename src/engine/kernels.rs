@@ -789,7 +789,7 @@ using namespace mpp::tensor_ops;
 
 constant constexpr int FRAG = 16;
 
-inline short2 frag_coord(ushort lane) {
+constexpr short2 frag_coord(ushort lane) {
     short row = (lane & 16) >> 2 | ((lane >> 1) & 3);
     short col = (lane & 1) * 4 + ((lane >> 3) & 1) * 8;
     return short2{col, row};

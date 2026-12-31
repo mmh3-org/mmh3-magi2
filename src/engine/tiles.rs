@@ -601,6 +601,63 @@ verus! {
         }),
     {}
 
+    #[verifier::bit_vector]
+    proof fn rotation_lane_sign(lane: u32, item: u32, d: u32, col: u32)
+        requires
+            lane < 32u32, item < 8u32,
+            d < 256u32, col < 256u32,
+            d & 15u32 == 0u32, col & 15u32 == 0u32,
+        ensures ({
+            let row = ((lane & 16u32) >> 2u32) | ((lane >> 1u32) & 3u32);
+            let x = (lane & 1u32) * 4u32 + ((lane >> 3u32) & 1u32) * 8u32;
+            let r = row + 8u32 * (item / 4u32);
+            let c = x + item % 4u32;
+            let low = (r as u32) ^ (c as u32);
+            let tap = ((d + r) as u32) ^ ((col + c) as u32);
+            let negative = ((low & 3u32) == 3u32) != ((low & 12u32) == 12u32);
+            let flip = ((d ^ col) & 48u32) == 48u32;
+            &&& r < 16u32 && c < 16u32
+            &&& (lane * 8u32 + item) < 256u32
+            &&& (negative != flip) == ((((tap & 3u32) == 3u32)
+                != ((tap & 12u32) == 12u32)) != ((tap & 48u32) == 48u32))
+        }),
+    {}
+
+    // Within each 64-term panel the low six bits select the same signs.
+    #[verifier::bit_vector]
+    proof fn rotation_panel_signs(k: u32, col: u32)
+        requires k < 256u32, col < 256u32, col & 64u32 == 0u32,
+        ensures ({
+            let a = k ^ col;
+            let b = k ^ (col | 64u32);
+            let flip_a = ((a & 48u32) == 48u32) != ((a & 192u32) == 192u32);
+            let flip_b = ((b & 48u32) == 48u32) != ((b & 192u32) == 192u32);
+            let flip = (a & 48u32) == 48u32;
+            let upper = col >= 128u32;
+            let negative_a = if upper { k >= 64u32 && k < 128u32 } else { k >= 192u32 };
+            let negative_b = if upper { k < 64u32 } else { k >= 128u32 && k < 192u32 };
+            &&& (a & 63u32) == (b & 63u32)
+            &&& flip_a == (flip != negative_a)
+            &&& flip_b == (flip != negative_b)
+        }),
+    {}
+
+    // Track the signs of the four panels. Floating-point rounding is checked on the device.
+    proof fn rotation_accumulator_signs(a: int, b: int, c: int, d: int, upper: bool)
+        ensures ({
+            let first = if upper { -a } else { a };
+            let prefix = if upper { -(first + b) } else { first + b };
+            let left = if upper { prefix + c } else { -(prefix + c) };
+            let right = if upper { -prefix + c } else { -(-prefix + c) };
+            let sum_a = if upper { left + d } else { -(left + d) };
+            let sum_b = right + d;
+            &&& sum_a == (if upper { a - b + c + d } else { a + b + c - d })
+            &&& sum_b == (if upper { -a + b + c + d } else { a + b - c + d })
+        }),
+    {
+        if upper {} else {}
+    }
+
     // A uint4 in either bank holds both groups of four BF16 values for one SIMD lane.
     #[verifier::bit_vector]
     proof fn rotation_tile_writer(index: u32)

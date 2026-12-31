@@ -229,9 +229,25 @@ inline vec<bfloat, 8> table_activation(const thread vec<float, 8> (&acc)[2], con
 "#;
 
 pub(super) const HEADER: &str = r#"
+using RotationSigns = metal::array<vec<bfloat, 8>, 32>;
+constexpr RotationSigns make_rotation_signs() {
+    RotationSigns signs{};
+    for (ushort lane = 0; lane < 32; ++lane) {
+        const short2 at = frag_coord(lane);
+        for (ushort j = 0; j < 8; ++j) {
+            const ushort bits = (at.y + 8 * (j / 4)) ^ (at.x + j % 4);
+            const bool neg = ((bits & 3) == 3) != ((bits & 12) == 12);
+            signs[lane][j] = bfloat(neg ? -0.0625f : 0.0625f);
+        }
+    }
+    return signs;
+}
+
+constant constexpr RotationSigns rotation_signs = make_rotation_signs();
+
 inline bool flip_fragment(uint k, uint col) {
     const uint mask = k ^ col;
-    return ((mask & 48) == 48) != ((mask & 192) == 192);
+    return (mask & 48) == 48;
 }
 
 inline uint fragment_index(uint col, uint page, uint lane, uint pages) {
@@ -239,22 +255,17 @@ inline uint fragment_index(uint col, uint page, uint lane, uint pages) {
 }
 
 inline void rotate_pair(const threadgroup uint4* input, thread vec<float, 8> (&acc)[2],
-                         uint page, uint col, uint lane, short2 at, uint pages) {
-    vec<bfloat, 8> base;
-    _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 2; ++i) {
-        _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 4; ++j) {
-            const ushort bits = (at.y + 8 * i) ^ (at.x + j);
-            const bool neg = ((bits & 3) == 3) != ((bits & 12) == 12);
-            base[4 * i + j] = bfloat(neg ? -0.0625f : 0.0625f);
-        }
-    }
+                         uint page, uint col, uint lane, uint pages) {
+    const auto base = rotation_signs[lane];
 
-    // Columns 64 apart have equal or opposite signs throughout the first 128 products.
+    // For col below 128 the signs of the four panels are +++- and ++-+.
+    // For the upper pair they are +-++ and -+++. Keep the tap order within each panel.
     acc[0] = vec<float, 8>(0);
     constexpr auto desc = matmul2d_descriptor(
         16, 16, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     _Pragma("clang loop unroll(full)") for (ushort k = 0; k < 128; k += 32) {
+        if (k == 64 && col >= 128) acc[0] = -acc[0];
         auto left = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
         auto right = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
         auto sum = op.template get_destination_cooperative_tensor<
@@ -271,19 +282,42 @@ inline void rotate_pair(const threadgroup uint4* input, thread vec<float, 8> (&a
         op.run(left, right, sum);
         _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j) acc[0][j] = sum[j];
     }
-    _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j)
-        acc[1][j] = col >= 128 ? -acc[0][j] : acc[0][j];
+    if (col >= 128) acc[0] = -acc[0];
+    acc[1] = -acc[0];
 
-    _Pragma("clang loop unroll(full)") for (ushort k = 128; k < 256; k += 16) {
-        const auto left = as_type<vec<bfloat, 8>>(input[fragment_index(k / 16, page, lane, pages)]);
-        vec<bfloat, 8> right[2];
-        _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
-            const bool neg = flip_fragment(k, col + 64 * n);
-            _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j)
-                right[n][j] = neg ? -base[j] : base[j];
+    // The two columns now take the same right fragment. Move the sign change to
+    // the running sums at the last panel boundary, before the final rounding.
+    constexpr auto suffix = matmul2d_descriptor(
+        16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<suffix, execution_simdgroup> pair;
+    _Pragma("clang loop unroll(full)") for (ushort k = 128; k < 256; k += 32) {
+        if (k == 192 && col < 128) {
+            acc[0] = -acc[0];
+            acc[1] = -acc[1];
         }
-        mul_frag<true, bfloat, bfloat, float>(acc[0], acc[1], left, right[0], right[1]);
+        auto left = pair.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto right = pair.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+        auto sum = pair.template get_destination_cooperative_tensor<
+            remove_addrspace_t<decltype(left)>, remove_addrspace_t<decltype(right)>, float>();
+        _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 2; ++i) {
+            const ushort d = k + 16 * i;
+            const auto f = as_type<vec<bfloat, 8>>(input[fragment_index(d / 16, page, lane, pages)]);
+            const bool neg = flip_fragment(d, col);
+            _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j) {
+                left[8 * i + j] = f[j];
+                const auto value = neg ? -base[j] : base[j];
+                right[16 * i + j] = value;
+                right[16 * i + j + 8] = value;
+                sum[8 * i + j] = acc[i][j];
+            }
+        }
+        pair.run(left, right, sum);
+        _Pragma("clang loop unroll(full)") for (ushort i = 0; i < 2; ++i) {
+            _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j)
+                acc[i][j] = sum[8 * i + j];
+        }
     }
+    if (col < 128) acc[0] = -acc[0];
 }
 
 inline vec<bfloat, 8> rotated_fragment(const thread vec<float, 8>& sum) {
@@ -401,7 +435,7 @@ const BODY: &str = r#"
         const uint page = sg / 8;
         const uint part = (sg % 8) / 4 * 8 + sg % 4;
         vec<float, 8> pair[2];
-        rotate_pair(activated, pair, page, part * 16, lane, at, 2);
+        rotate_pair(activated, pair, page, part * 16, lane, 2);
         _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
             const auto value = rotated_fragment(pair[n]);
             const uint col = part + 4 * n;
@@ -474,7 +508,7 @@ pub(super) fn rotate_expert(x: &Array) -> Result<Array> {
     const uint page = sg / 8;
     const uint part = (sg % 8) / 4 * 8 + sg % 4;
     vec<float, 8> pair[2];
-    rotate_pair(local, pair, page, part * 16, lane, at, 2);
+    rotate_pair(local, pair, page, part * 16, lane, 2);
     for (ushort i = 0; i < 2; ++i) {
         const auto value = rotated_fragment(pair[i]);
         emit_fragment(out, value, begin + 16 * page + at.y, end, band + (part + 4 * i) * 16 + at.x, 2048);
