@@ -92,16 +92,17 @@ impl<'a> ExpertWindow<'a> {
     ) -> Result<Array> {
         thread_local! {
             static EXPERT: MetalKernel = MetalKernel::new(
-                "magi2_convrot_expert",
-                &["a", "wu", "su", "wd", "sd", "tiles", "tokens"],
+                "magi2_convrot_lookup",
+                &["a", "wu", "su", "wd", "sd", "tiles", "tokens", "lut"],
                 &["out"],
                 BODY,
                 MetalKernelOptions {
-                    header: [MPP_HEADER, super::WEIGHT_PAIR, HEADER].concat(),
+                    header: [MPP_HEADER, super::WEIGHT_PAIR, HEADER, TABLE_ACTIVATION].concat(),
                     ensure_row_contiguous: true,
                     atomic_outputs: false,
                 },
             ).expect("MAGI-2 expert kernel");
+            static FACTORS: Result<Array> = swiglu_factors();
         }
         let rows = i32::try_from(tokens.size())?;
         ensure!(
@@ -123,6 +124,11 @@ impl<'a> ExpertWindow<'a> {
             .checked_add(i32::from(padded > rows))
             .context("too many ConvRot tiles")?;
         let down = matches!(projection, ExpertProjection::Down);
+        let lut = FACTORS.with(|lut| {
+            lut.as_ref()
+                .cloned()
+                .map_err(|err| anyhow::anyhow!("generating expert activation table: {err:#}"))
+        })?;
         let mut out = EXPERT.with(|kernel| unsafe {
             kernel.apply(
                 &[
@@ -133,6 +139,7 @@ impl<'a> ExpertWindow<'a> {
                     self.down_scale,
                     tiles,
                     tokens,
+                    &lut,
                 ],
                 &[MetalKernelOutput {
                     shape: vec![padded, if down { 512 } else { 2048 }],
@@ -170,6 +177,56 @@ impl<'a> ExpertWindow<'a> {
         })
     }
 }
+
+pub(super) fn swiglu_factors() -> Result<Array> {
+    let words = Array::from_slice(&(0..=u16::MAX).collect::<Vec<_>>(), &[65536]);
+    let generate = MetalKernel::new(
+        "magi2_swiglu_factors",
+        &["words"],
+        &["lut"],
+        r#"
+    const uint i = thread_position_in_grid.x;
+    const float g = min(float(as_type<bfloat>(words[i])), 7.0f);
+    volatile float x = g * 1.702f;
+    const float t = 1.0f / (1.0f + metal::exp(metal::abs(x)));
+    lut[i] = g * (g < 0 ? t : 1.0f - t);
+"#,
+        MetalKernelOptions {
+            header: String::new(),
+            ensure_row_contiguous: true,
+            atomic_outputs: false,
+        },
+    )?;
+    let out = unsafe {
+        generate.apply(
+            &[&words],
+            &[MetalKernelOutput {
+                shape: vec![65536],
+                dtype: Dtype::Float32,
+            }],
+            (65536, 1, 1),
+            (256, 1, 1),
+            MetalKernelApplyOptions::default(),
+        )
+    }?;
+    let values = out.into_iter().next().context("missing table")?;
+    values.eval()?;
+    Ok(values)
+}
+
+pub(super) const TABLE_ACTIVATION: &str = r#"
+inline vec<bfloat, 8> table_activation(const thread vec<float, 8> (&acc)[2], const device float* lut) {
+    vec<float, 8> z;
+    _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j)
+        z[j] = lut[as_type<ushort>(bfloat(acc[0][j]))];
+    vec<bfloat, 8> up;
+    _Pragma("clang loop unroll(full)") for (ushort j = 0; j < 8; ++j) {
+        const float u = clamp(float(bfloat(acc[1][j])), -7.0f, 7.0f);
+        up[j] = bfloat(z[j] * (u + 1.0f));
+    }
+    return up;
+}
+"#;
 
 pub(super) const HEADER: &str = r#"
 inline bool flip_fragment(uint k, uint col) {
@@ -332,7 +389,7 @@ const BODY: &str = r#"
             }
         }
         _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
-            const auto value = expert_activation(gate[m]);
+            const auto value = table_activation(gate[m], lut);
             if constexpr (GATE)
                 emit_fragment(out, value, begin + 16 * m + at.y, end, band + sg * 16 + at.x, OUT);
             else

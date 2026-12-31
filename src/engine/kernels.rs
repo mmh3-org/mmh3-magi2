@@ -2271,6 +2271,61 @@ mod tests {
 
     #[test]
     #[ignore = "uses the local Metal device"]
+    fn expert_table_keeps_the_bf16_activation_rounding() -> Result<()> {
+        let levels = [
+            0x0000u16, 0x8000, 0x0001, 0x8001, 0x0080, 0x8080, 0x3f00, 0xbf00, 0x3f7f, 0xbf7f,
+            0x3f80, 0xbf80, 0x3f81, 0xbf81, 0x4000, 0xc000, 0x40df, 0xc0df, 0x40e0, 0xc0e0, 0x40e1,
+            0xc0e1, 0x3eaa, 0xbeaa, 0x42a0, 0xc2a0, 0x3b80, 0xbb80, 0x1234, 0x9234, 0x7f7f, 0xff7f,
+        ];
+        let columns = Array::from_slice(&levels, &[32]);
+        let table = expert::swiglu_factors()?;
+        assert_eq!(table.shape(), &[65536]);
+        assert_eq!(table.dtype(), Dtype::Float32);
+        let kernel = MetalKernel::new(
+            "magi2_check_expert_table",
+            &["columns", "lut"],
+            &["actual", "expected"],
+            r#"
+                const uint i = thread_position_in_grid.x;
+                vec<float, 8> acc[2];
+                for (uint j = 0; j < 8; ++j) {
+                    const uint k = 8 * i + j;
+                    const ushort bits = ushort(k);
+                    acc[0][j] = (bits & 0x7f80) == 0x7f80 ? 0.0f : as_type<float>(uint(bits) << 16);
+                    acc[1][j] = as_type<float>(uint(columns[k >> 16]) << 16);
+                }
+                const auto a = table_activation(acc, lut);
+                const auto b = expert_activation(acc);
+                for (uint j = 0; j < 8; ++j) {
+                    actual[8 * i + j] = a[j];
+                    expected[8 * i + j] = b[j];
+                }
+            "#,
+            MetalKernelOptions {
+                header: [MPP_HEADER, expert::HEADER, expert::TABLE_ACTIVATION].concat(),
+                ensure_row_contiguous: true,
+                atomic_outputs: false,
+            },
+        )?;
+        const ELEMENTS: i32 = 32 * 65536;
+        let output = || MetalKernelOutput {
+            shape: vec![ELEMENTS],
+            dtype: Dtype::Bfloat16,
+        };
+        let result = unsafe {
+            kernel.apply(
+                &[&columns, &table],
+                &[output(), output()],
+                (ELEMENTS / 8, 1, 1),
+                (256, 1, 1),
+                MetalKernelApplyOptions::default(),
+            )
+        }?;
+        exact(&result[0], &result[1])
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
     fn signed_weights_preserve_all_codes_and_finite_bf16_scales() -> Result<()> {
         // Sweep every packed halfword at unity, then every signed level at every finite
         // BF16 scale. Dividing the scale first can flush tiny normal values to zero.
