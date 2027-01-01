@@ -1,11 +1,11 @@
 use super::{
     Array, Dtype, MPP_HEADER, MetalKernel, MetalKernelApplyOptions, MetalKernelOptions,
-    MetalKernelOutput, QKV_NORM, Result, WEIGHT_PAIR, ensure,
+    MetalKernelOutput, QKV_NORM, Result, TemplateArg, WEIGHT_PAIR, ensure,
     gqa::{PackedQkv, attention_bank},
 };
 use crate::engine::{
     int4::DenseInt4,
-    tiles::{qkv_grid_threads, qkv_matrix_rows},
+    tiles::{modal_qkv_rows, qkv_grid_threads, qkv_matrix_rows},
 };
 
 const PROJECT: &str = r#"
@@ -20,7 +20,8 @@ const PROJECT: &str = r#"
     const uint head = pos / height;
     const uint first = (band + pos % height) * 32;
 
-    const uint channel = head * 128 + group * 32 + at.y;
+    const uint modality = VIDEO == 0 || first < uint(VIDEO) ? 0 : (first < uint(AV) ? 1 : 2);
+    const uint channel = modality * 10240 + head * 128 + group * 32 + at.y;
     float scale[4];
     channel_scales<false, 16>(scales, channel, scale);
     const device bfloat* rows[4];
@@ -76,7 +77,7 @@ const PROJECT: &str = r#"
         const uint t = first + row;
         bfloat4 value = tile[row * 32 + lane];
         if (head < 72 && t < count)
-            value = normalise_head(value, head < 64 ? qw : kw, sine, cosine, t, lane);
+            value = normalise_head(value, (head < 64 ? qw : kw) + modality * 128, sine, cosine, t, lane);
         if (head < 64) {
             if (t < count)
                 ((device bfloat4*)query)[(head * count + t) * 32 + lane] = value;
@@ -112,19 +113,28 @@ pub(in crate::engine) fn project_qkv(
     kw: &Array,
     sine: &Array,
     cosine: &Array,
+    sizes: Option<[i32; 3]>,
 ) -> Result<PackedQkv> {
     let [rows, 6144] = *x.shape() else {
         anyhow::bail!("expected MAGI-2 QKV inputs of width 6144")
     };
     ensure!(qkv_matrix_rows(rows) && x.dtype() == Dtype::Bfloat16);
+    let (groups, video, av) = match sizes {
+        Some([v, a, t]) => {
+            ensure!(modal_qkv_rows(v, a, t) && v + a + t == rows);
+            (3, v, v + a)
+        }
+        None => (1, 0, 0),
+    };
     ensure!(
-        weights.codes.shape() == [10240, 768]
+        weights.codes.shape() == [groups * 10240, 768]
             && weights.codes.dtype() == Dtype::Uint32
-            && weights.scales.shape() == [10240]
+            && weights.scales.shape() == [groups * 10240]
             && weights.scales.dtype() == Dtype::Float32,
         "invalid signed MAGI-2 QKV matrix"
     );
-    ensure!(qw.size() == 128 && kw.size() == 128);
+    let norm = groups as usize * 128;
+    ensure!(qw.size() == norm && kw.size() == norm);
     ensure!(sine.shape() == [rows, 1, 48] && cosine.shape() == sine.shape());
     ensure!(
         [qw, kw, sine, cosine]
@@ -141,7 +151,13 @@ pub(in crate::engine) fn project_qkv(
             &[q, attention_bank(rows), attention_bank(rows)],
             (qkv_grid_threads(rows), 1, 1),
             (128, 1, 1),
-            MetalKernelApplyOptions::default(),
+            MetalKernelApplyOptions {
+                template_args: vec![
+                    ("VIDEO".into(), TemplateArg::Int(video)),
+                    ("AV".into(), TemplateArg::Int(av)),
+                ],
+                ..Default::default()
+            },
         )
     })?;
     let [query, key, value] = result

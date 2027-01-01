@@ -1109,6 +1109,149 @@ verus! {
     }
 }
 
+// MLX chooses its reduction for each 2,048-row chunk. A final chunk
+// with at most 32 rows can split the 6,144-channel down projection.
+#[cfg_attr(verus_keep_ghost, verus_spec(eligible =>
+    ensures eligible == (0 < rows <= 262143 && (rows % 2048 == 0 || rows % 2048 >= 33)),
+))]
+pub(crate) const fn outer_matrix_rows(rows: i32) -> bool {
+    if rows <= 0 || rows > i32::MAX / 8192 {
+        return false;
+    }
+    let tail = rows % PROJECTION_ROWS as i32;
+    tail == 0 || tail >= 33
+}
+
+// QKV packs the key and value banks in global 32-row tiles. Only the
+// final text tile may end before its last row.
+#[cfg_attr(verus_keep_ghost, verus_spec(eligible =>
+    ensures eligible == (
+        32 <= video && 32 <= audio && 13 <= text
+        && video % 32 == 0 && audio % 32 == 0
+        && video as int + audio as int + text as int <= MAX_ATTENTION_ROWS as int
+    ),
+))]
+pub(crate) const fn modal_qkv_rows(video: i32, audio: i32, text: i32) -> bool {
+    video >= 32
+        && audio >= 32
+        && text >= 13
+        && video % 32 == 0
+        && audio % 32 == 0
+        && video as i64 + audio as i64 + text as i64 <= MAX_ATTENTION_ROWS as i64
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    proof fn modal_qkv_tile(video: int, audio: int, text: int, row: int, head: int, lane: int)
+        requires
+            video >= 32, audio >= 32, text >= 13,
+            video % 32 == 0, audio % 32 == 0,
+            video + audio + text <= MAX_ATTENTION_ROWS as int,
+            0 <= row < video + audio + text, 0 <= head < 80, 0 <= lane < 128,
+        ensures ({
+            let first = (row / 32) * 32;
+            let group = if first < video {0int} else if first < video + audio {1int} else {2int};
+            &&& (group == 0 <==> row < video)
+            &&& (group == 1 <==> video <= row < video + audio)
+            &&& (group == 2 <==> row >= video + audio)
+            &&& 0 <= group * 10240 + head * 128 + lane < 30720
+            &&& 0 <= group * 128 + lane < 384
+        }),
+    {
+        assert((video + audio) % 32 == 0);
+    }
+
+    proof fn outer_projection_tail(rows: int, start: int)
+        requires
+            0 < rows <= 262143, rows % 2048 == 0 || rows % 2048 >= 33,
+            0 <= start < rows, start % 2048 == 0,
+        ensures ({
+            let n = if rows - start < 2048 { rows - start } else { 2048int };
+            &&& 33 <= n <= 2048
+            &&& 512int / (((n + 31) / 32) * 1024) <= 1
+            &&& 512int / (((n + 31) / 32) * 192) <= 1
+        }),
+    {
+        let n = if rows - start < 2048 { rows - start } else { 2048int };
+        assert((rows - start) % 2048 == rows % 2048);
+        assert(33 <= n <= 2048);
+        attention_output_partition(n);
+        let groups = ((n + 31) / 32) * 1024;
+        assert(512int / groups <= 1) by (nonlinear_arith) requires groups >= 2048;
+    }
+
+    proof fn outer_projection_bounds(rows: int, gate: bool, column: int, sg: int, half: int, lane: int)
+        requires
+            33 <= rows <= 32768, 0 <= column < (if gate { 256int } else { 48int }),
+            0 <= sg < 4, 0 <= half < 2, 0 <= lane < 16,
+        ensures ({
+            let cols = if gate { 256int } else { 48int };
+            let threads = ((rows + 31) / 32) * cols * 128;
+            let channel = if gate { (column * 4 + sg) * 16 + half * 16384 + lane }
+                          else { (column * 4 + sg) * 32 + half * 16 + lane };
+            &&& 0 < threads <= 33554432
+            &&& rows * 16384 <= i32::MAX as int
+            &&& gate ==> 0 <= channel < 32768 && channel * 6144 + 6143 < 32768 * 6144
+            &&& !gate ==> 0 <= channel < 6144 && channel * 16384 + 16383 < 6144 * 16384
+        }),
+    {
+        if gate {} else {}
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn outer_projections_preserve_the_mlx_reduction_for_every_tail() {
+    for rows in 1..=4 * 2048 {
+        let last = 1 + (rows - 1) % 2048;
+        let matches = [32768, 6144].into_iter().all(|width| {
+            let groups = ((last + 31) / 32) * (width / 32);
+            last >= 13 && 512 / groups <= 1
+        });
+        assert_eq!(outer_matrix_rows(rows), matches, "rows {rows}");
+    }
+    for rows in [0, -1, i32::MIN, i32::MAX] {
+        assert!(!outer_matrix_rows(rows));
+    }
+    for n in [33, 224, 267, 30464, 32768, 59136] {
+        assert!(outer_matrix_rows(n));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn grouped_qkv_never_lends_a_tile_to_the_next_group() {
+    for sizes in [
+        [30464, 224, 267],
+        [32, 32, 13],
+        [59136, 416, 225],
+        [96, 64, 192],
+    ] {
+        let [v, a, t] = sizes;
+        assert!(modal_qkv_rows(v, a, t));
+        let group = |row| i32::from(row >= v) + i32::from(row >= v + a);
+        for row in 0..v + a + t {
+            assert_eq!(group(row), group(row / 32 * 32));
+        }
+    }
+    for [v, a, t] in [
+        [32, 32, 12],
+        [31, 33, 13],
+        [64, 95, 33],
+        [33, 31, 33],
+        [0, 64, 33],
+        [64, 0, 33],
+        [32, 32, 0],
+        [32, 32, -1],
+        [32, 32, i32::MAX],
+        [i32::MAX, 32, 33],
+        [32, i32::MIN, 33],
+        [524256, 32, 32],
+    ] {
+        assert!(!modal_qkv_rows(v, a, t));
+    }
+}
+
 // MLX splits the 4096-column gate product across K for 64 rows or fewer.
 // The 2048-row schedule applies to the whole input and each modality separately.
 #[cfg_attr(verus_keep_ghost, verus_spec(eligible =>

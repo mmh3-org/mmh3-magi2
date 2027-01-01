@@ -2241,6 +2241,45 @@ pub fn mpp_attn_i8qk_gqa8_gated(
 mod tests {
     use super::*;
 
+    use crate::engine::int4::{DenseInt4, Int4, Packed};
+    pub(super) fn matrices(
+        groups: i32,
+        rows: i32,
+        width: i32,
+        salt: u32,
+    ) -> Result<(DenseInt4, Vec<Int4>)> {
+        let elements = rows * width / 8;
+        let words = (0..(elements * groups) as u32)
+            .map(|i| {
+                i.wrapping_add(salt)
+                    .wrapping_mul(0x354b_8fad)
+                    .rotate_left(i % 32)
+            })
+            .collect::<Vec<_>>();
+        let scales = (0..rows * groups)
+            .map(|i| (i % 157 + 1) as f32 / 5203.)
+            .collect::<Vec<_>>();
+        let packed = DenseInt4 {
+            codes: Array::from_slice(&words, &[rows * groups, width / 8]),
+            scales: Array::from_slice(&scales, &[rows * groups]),
+        };
+        let reference = words
+            .chunks_exact(elements as usize)
+            .zip(scales.chunks_exact(rows as usize))
+            .map(|(w, s)| {
+                Packed::Signed {
+                    words: crate::shard::PackedRows::full(
+                        w.iter().map(|v| v ^ 0x8888_8888).collect(),
+                    ),
+                    scales: s.to_vec(),
+                    shape: vec![rows, width / 2],
+                }
+                .upload()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((packed, reference))
+    }
+
     pub(super) fn fixture(shape: &[i32], seed: u64) -> Array {
         let mut state = seed;
         let values: Vec<f32> = (0..shape.iter().product::<i32>())
@@ -2621,8 +2660,51 @@ mod tests {
 
     #[test]
     #[ignore = "uses the local Metal device"]
+    fn qkv_keeps_modality_weights_and_global_positions() -> Result<()> {
+        use mlx_rs::ops::indexing::IndexOp;
+
+        let (dense, affine) = matrices(3, 10240, 6144, 141)?;
+        let qw = fixture(&[3, 128], 37);
+        let kw = fixture(&[3, 128], 97);
+        for sizes @ [video, audio, text] in [[32, 32, 13], [96, 64, 33], [64, 224, 267]] {
+            let av = video + audio;
+            let rows = av + text;
+            let x = fixture(&[rows, 6144], 89).as_dtype(Dtype::Bfloat16)?;
+            let sine = fixture(&[rows, 1, 48], 283);
+            let cosine = fixture(&[rows, 1, 48], 421);
+            let project = |spans, norm: &Array| {
+                project_qkv(&x, &dense, norm, &kw, &sine, &cosine, Some(spans))
+            };
+            let actual = project(sizes, &qw)?;
+            let values = mlx_rs::ops::concatenate(
+                &[
+                    affine[0].forward(&x.index(..video), None)?,
+                    affine[1].forward(&x.index(video..av), None)?,
+                    affine[2].forward(&x.index(av..), None)?,
+                ],
+                0,
+            )?;
+            let query = fused_qkv_norm_rope(&values, &qw, &sine, &cosine, 0, 64, video, av)?;
+            let key = fused_qkv_norm_rope(&values, &kw, &sine, &cosine, 8192, 8, video, av)?;
+            let value = values
+                .index((.., 9216..))
+                .reshape(&[rows, 8, 128])?
+                .transpose_axes(&[1, 0, 2])?
+                .expand_dims(0)?;
+            let expected = PackedQkv::from_heads(&query, &key, &value)?;
+            exact(&actual.query, &expected.query)?;
+            exact(&actual.key, &expected.key)?;
+            exact(&actual.value, &expected.value)?;
+            assert!(project([video - 1, audio + 1, text], &qw).is_err());
+            assert!(project([video, audio, text + 1], &qw).is_err());
+            assert!(project(sizes, &qw.index(0)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
     fn qkv_matches_separate_projections_and_zeroes_the_packed_tail() -> Result<()> {
-        use crate::engine::int4::{DenseInt4, Packed};
         use mlx_rs::ops::indexing::IndexOp;
 
         let words = (0..10240 * 768u32)
@@ -2649,7 +2731,7 @@ mod tests {
             let x = fixture(&[rows, 6144], 89).as_dtype(Dtype::Bfloat16)?;
             let sine = fixture(&[rows, 1, 48], 283);
             let cosine = fixture(&[rows, 1, 48], 421);
-            let result = project_qkv(&x, &dense, &qw, &kw, &sine, &cosine);
+            let result = project_qkv(&x, &dense, &qw, &kw, &sine, &cosine, None);
             if rows == 12 {
                 assert!(result.is_err());
                 continue;
@@ -2674,10 +2756,15 @@ mod tests {
                     &actual.attend(&sinks, &gate)?,
                     &expected.attend(&sinks, &gate)?,
                 )?;
-                assert!(project_qkv(&x, &dense, &qw.index(..127), &kw, &sine, &cosine).is_err());
-                assert!(project_qkv(&x, &dense, &qw, &kw, &sine.index(1..), &cosine).is_err());
                 assert!(
-                    project_qkv(&x.as_type::<f32>()?, &dense, &qw, &kw, &sine, &cosine).is_err()
+                    project_qkv(&x, &dense, &qw.index(..127), &kw, &sine, &cosine, None).is_err()
+                );
+                assert!(
+                    project_qkv(&x, &dense, &qw, &kw, &sine.index(1..), &cosine, None).is_err()
+                );
+                assert!(
+                    project_qkv(&x.as_type::<f32>()?, &dense, &qw, &kw, &sine, &cosine, None)
+                        .is_err()
                 );
             }
         }

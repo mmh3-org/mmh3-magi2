@@ -4,7 +4,7 @@ use super::{
 };
 use crate::engine::{
     int4::DenseInt4,
-    tiles::{attention_output_rows, attention_output_threads, mlp_matrix_rows},
+    tiles::{attention_output_rows, attention_output_threads, mlp_matrix_rows, outer_matrix_rows},
 };
 
 thread_local! {
@@ -387,12 +387,71 @@ pub(in crate::engine) fn attention_output(x: &Array, w: &DenseInt4) -> Result<Ar
     Ok(out.remove(0))
 }
 
+const OUTER_PRODUCT: &str = r#"
+    constexpr uint K = GATE ? 6144u : 16384u;
+    constexpr uint COLUMNS = GATE ? 256u : 48u;
+    const uint count = x_shape[0];
+    const uint gid = threadgroup_position_in_grid.x;
+    const auto tile = modality_tile(gid, count, count, count, COLUMNS, 16);
+    const uint tid = thread_position_in_threadgroup.x;
+    const short2 at = frag_coord(ushort(tid & 31));
+    const uint col = (tile.column * 4 + (tid >> 5)) * (GATE ? 16 : 32);
+    vec<float, 8> acc[2][2];
+    project_pair<K>(x, words, scales, tile, col + at.y, GATE ? 16384u : 16u, at, acc);
+    _Pragma("clang loop unroll(full)") for (ushort m = 0; m < 2; ++m) {
+        const uint row = tile.first + 16 * m + at.y;
+        if constexpr (GATE) {
+            const auto values = expert_activation(acc[m]);
+            emit_fragment(out, values, row, count, col + at.x, 16384);
+        } else {
+            _Pragma("clang loop unroll(full)") for (ushort n = 0; n < 2; ++n) {
+                const auto values = vec<bfloat, 8>(acc[m][n]);
+                emit_fragment(out, values, row, count, col + n * 16 + at.x, 6144);
+            }
+        }
+    }
+"#;
+
+thread_local! {
+    static OUTER: MetalKernel = MetalKernel::new(
+        "magi2_outer_product", &["x", "words", "scales"], &["out"],
+        OUTER_PRODUCT, projection_options(),
+    ).expect("MAGI-2 dense layer projection");
+}
+
+pub(in crate::engine) fn outer_product(x: &Array, w: &DenseInt4, gate: bool) -> Result<Array> {
+    let (width, channels, columns) = if gate {
+        (6144, 16384, 256)
+    } else {
+        (16384, 6144, 48)
+    };
+    let &[rows, k] = x.shape() else {
+        anyhow::bail!("expected a matrix for the dense layer projection");
+    };
+    ensure!(x.dtype() == Dtype::Bfloat16 && k == width);
+    ensure!(outer_matrix_rows(rows) && rows <= 16 * crate::engine::BLOCK_ROWS);
+    check(w, if gate { 2 * channels } else { channels }, width)?;
+    let mut out = OUTER.with(|kernel| unsafe {
+        kernel.apply(
+            &[x, &w.codes, &w.scales],
+            &[output(vec![rows, channels])],
+            (((rows + 31) / 32) * columns * 128, 1, 1),
+            (128, 1, 1),
+            MetalKernelApplyOptions {
+                template_args: vec![("GATE".into(), TemplateArg::Bool(gate))],
+                ..Default::default()
+            },
+        )
+    })?;
+    Ok(out.remove(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{
-        int4::{Int4, Packed, Rotation, swiglu},
-        kernels::tests::{exact, fixture},
+        int4::{Int4, Rotation, swiglu},
+        kernels::tests::{exact, fixture, matrices},
         schedule_blocks,
     };
     use mlx_rs::ops::{self, indexing::IndexOp};
@@ -426,39 +485,6 @@ mod tests {
         }
         assert!(mlp_matrix_rows(262_143));
         assert!(!mlp_matrix_rows(262_144));
-    }
-
-    fn matrices(groups: i32, rows: i32, width: i32, salt: u32) -> Result<(DenseInt4, Vec<Int4>)> {
-        let elements = rows * width / 8;
-        let words = (0..(elements * groups) as u32)
-            .map(|i| {
-                i.wrapping_add(salt)
-                    .wrapping_mul(0x354b_8fad)
-                    .rotate_left(i % 32)
-            })
-            .collect::<Vec<_>>();
-        let scales = (0..rows * groups)
-            .map(|i| (i % 157 + 1) as f32 / 5203.)
-            .collect::<Vec<_>>();
-        let packed = DenseInt4 {
-            codes: Array::from_slice(&words, &[rows * groups, width / 8]),
-            scales: Array::from_slice(&scales, &[rows * groups]),
-        };
-        let reference = words
-            .chunks_exact(elements as usize)
-            .zip(scales.chunks_exact(rows as usize))
-            .map(|(w, s)| {
-                Packed::Signed {
-                    words: crate::shard::PackedRows::full(
-                        w.iter().map(|v| v ^ 0x8888_8888).collect(),
-                    ),
-                    scales: s.to_vec(),
-                    shape: vec![rows, width / 2],
-                }
-                .upload()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok((packed, reference))
     }
 
     #[test]
@@ -539,6 +565,33 @@ mod tests {
         }
         assert!(attention_output(&x.as_type::<f32>()?, &weights).is_err());
         assert!(attention_output(&x.reshape(&[2113 * 2, 4096])?, &weights).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "uses the local Metal device"]
+    fn outer_gate_and_down_match_the_chunked_affine_projections() -> Result<()> {
+        let (up, gates) = matrices(1, 32768, 6144, 367)?;
+        let (down, outputs) = matrices(1, 6144, 16384, 379)?;
+        let rot = Rotation::new()?;
+        let x = fixture(&[2081, 6144], 739).as_dtype(Dtype::Bfloat16)?;
+        for rows in [33, 63, 64, 224, 267, 513, 2048, 2081] {
+            let part = x.index(..rows);
+            let hidden = outer_product(&rot.apply(&part)?, &up, true)?;
+            let expected = schedule_blocks(rows, true, |range| {
+                swiglu(&gates[0].forward(&rot.apply(&part.index(range))?, None)?)
+            })?;
+            exact(&hidden, &expected)?;
+            let y = outer_product(&rot.apply(&hidden)?, &down, false)?;
+            let reference = schedule_blocks(rows, true, |range| {
+                outputs[0].forward(&rot.apply(&expected.index(range))?, None)
+            })?;
+            exact(&y, &reference)?;
+        }
+        assert!(outer_product(&x.index(..32), &up, true).is_err());
+        assert!(outer_product(&x.index(..2049), &up, true).is_err());
+        assert!(outer_product(&x, &down, true).is_err());
+        assert!(outer_product(&x, &down, false).is_err());
         Ok(())
     }
 }

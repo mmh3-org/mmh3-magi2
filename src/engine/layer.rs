@@ -286,15 +286,19 @@ impl Layer<'_> {
             return Ok(None);
         };
         let key = "attention.linear_qkv";
-        if !self.routed
-            || !self.uses_gqa(x.shape()[0])
+        let [v, a, t] = self.seq.sizes;
+        if !self.uses_gqa(x.shape()[0])
+            || (!self.routed && !super::tiles::modal_qkv_rows(v, a, t))
+            || self.seq.sine.shape().last() != Some(&48)
             || self.arch.hidden != 6144
             || !super::tiles::qkv_matrix_rows(x.shape()[0])
             || self.weights.has_codebook(key)
         {
             return Ok(None);
         }
-        let matrix = self.cache.dense_matrix(&self.weights, key, 0..10240)?;
+        let matrix = self
+            .cache
+            .dense_matrix(&self.weights, key, 0..self.groups() * 10240)?;
         let qw = self.cache.float(&self.weights, "attention.q_norm.weight")?;
         let kw = self.cache.float(&self.weights, "attention.k_norm.weight")?;
         let rotated = rot.apply(x)?;
@@ -305,6 +309,7 @@ impl Layer<'_> {
             &kw,
             &self.seq.sine,
             &self.seq.cosine,
+            (!self.routed).then_some(self.seq.sizes),
         )?))
     }
 
@@ -318,14 +323,23 @@ impl Layer<'_> {
         };
         let key = "attention.linear_proj";
         if let Precision::Reference(rot) = &self.seq.precision
-            && self.routed
             && self.uses_gqa(out.shape()[0])
+            && (self.routed
+                || self
+                    .seq
+                    .sizes
+                    .into_iter()
+                    .all(super::tiles::attention_output_rows))
             && self.arch.hidden == 6144
             && super::tiles::attention_output_rows(out.shape()[0])
             && !self.weights.has_codebook(key)
         {
-            let matrix = self.cache.dense_matrix(&self.weights, key, 0..6144)?;
-            return super::kernels::mlp::attention_output(&rot.apply(&out)?, &matrix);
+            return self.seq.grouped(&out, self.groups(), |part, i| {
+                let matrix =
+                    self.cache
+                        .dense_matrix(&self.weights, key, i * 6144..(i + 1) * 6144)?;
+                super::kernels::mlp::attention_output(&rot.apply(&part)?, &matrix)
+            });
         }
         self.linear(key, &out, self.groups(), self.arch.hidden)
     }
@@ -470,6 +484,44 @@ impl Layer<'_> {
             }
         };
         Ok(out)
+    }
+
+    fn outer_ff(&mut self, rot: &Rotation, x: &Array) -> Result<Array> {
+        use super::kernels::mlp::outer_product;
+
+        let up = "mlp.gate_up_proj";
+        let down = "mlp.down_proj";
+        if self.seq.original
+            || self.arch.hidden != 6144
+            || self.arch.dense != 16384
+            || !self
+                .seq
+                .sizes
+                .into_iter()
+                .all(super::tiles::outer_matrix_rows)
+            || self.weights.has_codebook(up)
+            || self.weights.has_codebook(down)
+        {
+            return self.reference_ff(rot, "", x, 3, self.arch.dense);
+        }
+        self.seq.grouped(x, 3, |part, i| {
+            let gate = self
+                .cache
+                .dense_matrix(&self.weights, up, i * 32768..(i + 1) * 32768)?;
+            let output = self
+                .cache
+                .dense_matrix(&self.weights, down, i * 6144..(i + 1) * 6144)?;
+            let project = |input: &Array| -> Result<Array> {
+                let h = outer_product(&rot.apply(input)?, &gate, true)?;
+                outer_product(&rot.apply(&h)?, &output, false)
+            };
+            let rows = part.shape()[0];
+            if rows <= 16 * super::BLOCK_ROWS {
+                project(&part)
+            } else {
+                super::schedule_blocks(rows, true, |range| project(&part.index(range)))
+            }
+        })
     }
 
     fn reference_ff(
@@ -677,7 +729,7 @@ impl Layer<'_> {
         let x = self.normalise("mlp.pre_norm.weight", input, Dtype::Bfloat16)?;
         if let Precision::Reference(rot) = &self.seq.precision {
             if !self.routed {
-                return self.reference_ff(rot, "", &x, 3, self.arch.dense);
+                return self.outer_ff(rot, &x);
             }
             if let Some(batch) = self.mlp_batch(prefetch.as_ref()) {
                 return self.signed_mlp(&x, rot, batch, prefetch);
