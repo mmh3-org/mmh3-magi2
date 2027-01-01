@@ -256,7 +256,7 @@ impl Shard {
         if entry.shape.len() != 3 {
             return self.read_rows(name, range).map(PackedRows::full);
         }
-        const { assert!(matches!(size_of::<T>(), 1 | 4)) }
+        const { assert!(matches!(size_of::<T>(), 1 | 4) && align_of::<T>() == size_of::<T>()) }
         let rows = self.rows(name, &range)?;
         let width = size_of::<T>();
         ensure!(
@@ -401,6 +401,22 @@ pub fn write_tensors(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn dense_weights_keep_the_payload_without_an_expert_prefix() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        let header = br#"{"w":{"dtype":"I8","shape":[3,8],"data_offsets":[0,24]}}"#;
+        let data: Vec<u8> = (0..24).collect();
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(header)?;
+        file.write_all(&data)?;
+        let words = Shard::open_nocache(file.path())?.words("w", 1..3)?;
+        assert_eq!(words.first, 0);
+        assert_eq!(words.storage.len(), 4);
+        assert_eq!(bytemuck::cast_slice::<_, u8>(words.as_slice()), &data[8..]);
+        Ok(())
+    }
 
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
