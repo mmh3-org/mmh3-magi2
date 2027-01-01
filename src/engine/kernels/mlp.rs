@@ -449,7 +449,9 @@ mod tests {
             .zip(scales.chunks_exact(rows as usize))
             .map(|(w, s)| {
                 Packed::Signed {
-                    words: w.iter().map(|v| v ^ 0x8888_8888).collect(),
+                    words: crate::shard::PackedRows::full(
+                        w.iter().map(|v| v ^ 0x8888_8888).collect(),
+                    ),
                     scales: s.to_vec(),
                     shape: vec![rows, width / 2],
                 }

@@ -2636,7 +2636,9 @@ mod tests {
             scales: Array::from_slice(&scales, &[10240]),
         };
         let affine = Packed::Signed {
-            words: words.into_iter().map(|w| w ^ 0x8888_8888).collect(),
+            words: crate::shard::PackedRows::full(
+                words.into_iter().map(|w| w ^ 0x8888_8888).collect(),
+            ),
             scales,
             shape: vec![10240, 6144 / 2],
         }

@@ -13,7 +13,7 @@ use super::kernels::{
 };
 use crate::{
     model::Architecture,
-    shard::{self, Shard},
+    shard::{self, PackedRows, Shard},
 };
 
 pub struct Weights<'a> {
@@ -44,7 +44,7 @@ impl<'a> Weights<'a> {
         let scales = self.shard.floats(&format!("{name}_scale"), range)?;
         let scale_shape = d[..last].to_vec();
         d[last] /= 4;
-        let codes = Array::from_slice(&words, &d);
+        let codes = Array::from_slice(words.as_slice(), &d);
         let scales = Array::from_slice(&scales, &scale_shape);
         Ok(DenseInt4 { codes, scales })
     }
@@ -70,7 +70,9 @@ impl<'a> Weights<'a> {
             let channel = self
                 .shard
                 .floats(&format!("{name}_s_channel"), range.clone())?;
-            let relative = self.shard.bytes(&format!("{name}_s_rel"), range)?;
+            let relative = self
+                .shard
+                .relative_scales(&format!("{name}_s_rel"), range)?;
             let table = codebook_table(&levels)?;
             return Ok(Packed::Codebook {
                 words,
@@ -91,12 +93,10 @@ impl<'a> Weights<'a> {
         shape[0] = range.len() as i32;
         ensure!(shape[last] % 4 == 0, "unaligned signed INT4 words");
         shape[last] /= 4;
-        let mut words = Vec::new();
-        self.shard
-            .read_words_into(&name, range.clone(), &mut words)?;
+        let words = self.shard.words(&name, range.clone())?;
         let scales = self.shard.floats(&format!("{name}_scale"), range)?;
         Ok(RawInt4 {
-            codes: Array::from_slice(&words, &shape),
+            codes: Array::from_slice(words.as_slice(), &shape),
             scales: Array::from_slice(&scales, &shape[..last]),
         })
     }
@@ -502,7 +502,7 @@ impl RawInt4 {
             &self.codes.try_as_slice::<u32>()?[experts.start * stride..experts.end * stride];
         let scales = &self.scales.try_as_slice::<f32>()?[experts.start * n..experts.end * n];
         Packed::new(
-            words.to_vec(),
+            PackedRows::full(words.to_vec()),
             scales.to_vec(),
             vec![experts.len() as i32, shape[1], shape[2] * 4],
         )?
@@ -638,14 +638,14 @@ pub enum Int4 {
 
 pub(super) enum Packed {
     Signed {
-        words: Vec<u32>,
+        words: PackedRows<u32>,
         scales: Vec<f32>,
         shape: Vec<i32>,
     },
     Codebook {
-        words: Vec<u32>,
+        words: PackedRows<u32>,
         channel: Vec<f32>,
-        relative: Vec<u8>,
+        relative: PackedRows<u8>,
         table: Vec<i8>,
         shape: Vec<i32>,
     },
@@ -683,14 +683,14 @@ fn codebook_table(levels: &[f32]) -> Result<Vec<i8>> {
 }
 
 impl Packed {
-    fn new(mut words: Vec<u32>, scales: Vec<f32>, shape: Vec<i32>) -> Result<Self> {
+    fn new(mut words: PackedRows<u32>, scales: Vec<f32>, shape: Vec<i32>) -> Result<Self> {
         let last = shape.len() - 1;
         ensure!(
             shape[last] % 32 == 0,
             "ConvRot rows require a multiple of 64 input channels"
         );
         // ConvRot stores two's-complement nibbles, low first. MLX uses unsigned affine codes.
-        for word in &mut words {
+        for word in words.as_mut_slice() {
             *word ^= 0x8888_8888;
         }
         Ok(Self::Signed {
@@ -709,7 +709,7 @@ impl Packed {
             } => {
                 let last = shape.len() - 1;
                 shape[last] /= 4;
-                let codes = Array::from_slice(&words, &shape);
+                let codes = Array::from_slice(words.as_slice(), &shape);
                 let scales = Array::from_slice(&scales, &shape[..last]);
                 Int4::from_affine_codes(codes, &scales)
             }
@@ -722,8 +722,13 @@ impl Packed {
             } => {
                 let row = shape.last_mut().unwrap();
                 *row = row.checked_mul(2).context("codebook width overflow")?;
-                let values =
-                    super::kernels::expand_codebook(&words, &channel, &relative, &table, &shape)?;
+                let values = super::kernels::expand_codebook(
+                    words.as_slice(),
+                    &channel,
+                    relative.as_slice(),
+                    &table,
+                    &shape,
+                )?;
                 let matrix = match values.ndim() {
                     2 => values.transpose()?,
                     3 => values.transpose_axes(&[0, 2, 1])?,
@@ -883,8 +888,12 @@ mod tests {
                 .try_as_slice::<f32>()?,
             x.as_type::<f32>()?.try_as_slice::<f32>()?
         );
-        let w =
-            Packed::new(vec![0x7878_7878; 256 * 32], vec![0.25; 256], vec![256, 128])?.upload()?;
+        let w = Packed::new(
+            PackedRows::full(vec![0x7878_7878; 256 * 32]),
+            vec![0.25; 256],
+            vec![256, 128],
+        )?
+        .upload()?;
         let y = w.forward(&x, None)?.as_type::<f32>()?;
         assert!(y.try_as_slice::<f32>()?.iter().all(|v| *v == -32.));
         let mut other = vec![0f32; 256];

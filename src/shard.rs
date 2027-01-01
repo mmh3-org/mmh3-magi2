@@ -66,6 +66,27 @@ struct Rows {
     stride: usize,
 }
 
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) struct PackedRows<T> {
+    storage: Vec<T>,
+    first: usize,
+}
+
+#[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+impl<T> PackedRows<T> {
+    pub(crate) fn full(storage: Vec<T>) -> Self {
+        Self { storage, first: 0 }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[T] {
+        &self.storage[self.first..]
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.storage[self.first..]
+    }
+}
+
 #[derive(Debug)]
 pub struct Shard {
     file: File,
@@ -211,26 +232,55 @@ impl Shard {
     }
 
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub fn words(&self, name: &str, range: Range<usize>) -> Result<Vec<u32>> {
-        ensure!(
-            self.entry(name)?.dtype == Dtype::I8,
-            "expected packed nibbles in {name}"
-        );
-        self.read_rows(name, range)
+    pub fn words(&self, name: &str, range: Range<usize>) -> Result<PackedRows<u32>> {
+        self.packed_rows(name, Dtype::I8, range)
     }
 
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
-    pub fn read_words_into(
+    pub fn relative_scales(&self, name: &str, range: Range<usize>) -> Result<PackedRows<u8>> {
+        self.packed_rows(name, Dtype::E4m3, range)
+    }
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    fn packed_rows<T: bytemuck::Pod>(
         &self,
         name: &str,
+        dtype: Dtype,
         range: Range<usize>,
-        dst: &mut Vec<u32>,
-    ) -> Result<()> {
+    ) -> Result<PackedRows<T>> {
+        use crate::engine::io_plan::{packed_capacity, page_shift, page_word_shift};
+        let entry = self.entry(name)?;
+        ensure!(entry.dtype == dtype, "expected {dtype:?} in {name}");
+        // MAGI-2 streams rank-three expert banks. Dense projections can be
+        // reused between steps and do not need a page of extra capacity.
+        if entry.shape.len() != 3 {
+            return self.read_rows(name, range).map(PackedRows::full);
+        }
+        const { assert!(matches!(size_of::<T>(), 1 | 4)) }
+        let rows = self.rows(name, &range)?;
+        let width = size_of::<T>();
         ensure!(
-            self.entry(name)?.dtype == Dtype::I8,
-            "expected packed nibbles in {name}"
+            rows.stride.is_multiple_of(width),
+            "misaligned rows in {name}"
         );
-        self.read_rows_into(name, range, dst)
+        let count = rows.bytes / width;
+        let capacity = packed_capacity(count, width).context("expert buffer overflow")?;
+        let mut storage = vec![T::zeroed(); capacity];
+        let address = storage.as_ptr() as usize;
+        let first = if width == 1 {
+            page_shift(rows.offset as usize, address)
+        } else {
+            page_word_shift(rows.offset as usize, address)
+        };
+        storage.truncate(first + count);
+        let mut window = PackedRows { storage, first };
+        self.read_into_slot(
+            name,
+            dtype,
+            range,
+            bytemuck::cast_slice_mut(window.as_mut_slice()),
+        )?;
+        Ok(window)
     }
 
     #[cfg(any(
@@ -351,6 +401,59 @@ pub fn write_tensors(
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn owned_expert_reads_align_the_selected_slice_and_hide_padding() -> Result<()> {
+        use crate::engine::io_plan::PAGE_BYTES;
+
+        let stride = PAGE_BYTES + 64;
+        let input = (0..3 * stride).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        for (dtype, position) in [
+            (Dtype::I8, 14664),
+            (Dtype::I8, 14665),
+            (Dtype::I8, PAGE_BYTES - 64),
+            (Dtype::E4m3, 1417),
+        ] {
+            let mut file = tempfile::NamedTempFile::new()?;
+            let mut header = serde_json::to_vec(&serde_json::json!({
+                "w":{"dtype":dtype,"shape":[3,2,stride/2],"data_offsets":[0,input.len()]}
+            }))?;
+            header.resize(position - 8, b' ');
+            file.write_all(&(header.len() as u64).to_le_bytes())?;
+            file.write_all(&header)?;
+            file.write_all(&input)?;
+            let shard = Shard::open_nocache(file.path())?;
+            let offset = (position + stride) % PAGE_BYTES;
+            if dtype == Dtype::I8 {
+                let mut words = shard.words("w", 1..3)?;
+                if offset.is_multiple_of(4) {
+                    assert_eq!(words.as_slice().as_ptr() as usize % PAGE_BYTES, offset);
+                } else {
+                    assert_eq!(words.first, 0);
+                }
+                assert_eq!(
+                    bytemuck::cast_slice::<_, u8>(words.as_slice()),
+                    &input[stride..]
+                );
+                words.as_mut_slice().fill(u32::MAX);
+                assert!(words.storage[..words.first].iter().all(|&v| v == 0));
+                assert!(shard.relative_scales("w", 1..3).is_err());
+                assert!(shard.words("w", 3..3).is_err());
+                assert!(shard.words("w", 1..4).is_err());
+                file.as_file()
+                    .set_len((position + input.len() - 1) as u64)?;
+                assert!(shard.words("w", 1..3).is_err());
+            } else {
+                let scales = shard.relative_scales("w", 1..3)?;
+                assert_eq!(scales.as_slice().as_ptr() as usize % PAGE_BYTES, offset);
+                assert_eq!(scales.as_slice(), &input[stride..]);
+                assert!(shard.words("w", 1..3).is_err());
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(all(feature = "metal", target_os = "macos", target_arch = "aarch64"))]
     #[test]
     fn streaming_reads_only_the_requested_rows_and_keeps_the_edges() -> Result<()> {

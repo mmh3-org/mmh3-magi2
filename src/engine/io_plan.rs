@@ -42,6 +42,30 @@ pub(crate) fn page_word_shift(offset: usize, address: usize) -> usize {
     page_shift(offset, address) / 4
 }
 
+// Reserve the largest possible whole-element prefix before the allocator
+// chooses an address. Vec also limits the allocation in bytes to isize::MAX.
+#[cfg_attr(verus_keep_ghost, verus_spec(out =>
+    ensures
+        match out {
+            Some(total) => (width == 1 || width == 4)
+                && total as int == count as int + (PAGE_BYTES as int) / (width as int) - 1
+                && (total as int) * (width as int) <= isize::MAX as int,
+            None => (width != 1 && width != 4)
+                || (count as int) * (width as int) + PAGE_BYTES as int - width as int > isize::MAX as int,
+        },
+))]
+pub(crate) const fn packed_capacity(count: usize, width: usize) -> Option<usize> {
+    if width != 1 && width != 4 {
+        return None;
+    }
+    let spare = PAGE_BYTES / width - 1;
+    if count > isize::MAX as usize / width - spare {
+        None
+    } else {
+        Some(count + spare)
+    }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(parts =>
     ensures
         parts.0 < PAGE_BYTES,
@@ -410,9 +434,22 @@ pub(crate) fn vector_tail_rows(rows: usize, experts: usize) -> usize {
 #[cfg(all(test, not(verus_keep_ghost)))]
 mod tests {
     use super::{
-        MAX_ROUTES, PAGE_BYTES, bucket_rows, can_skip_step, fits_ram_budget, page_parts,
-        page_shift, page_word_shift, plan_readers, pool_capacity, vector_tail_rows,
+        MAX_ROUTES, PAGE_BYTES, bucket_rows, can_skip_step, fits_ram_budget, packed_capacity,
+        page_parts, page_shift, page_word_shift, plan_readers, pool_capacity, vector_tail_rows,
     };
+
+    #[test]
+    fn packed_capacity_counts_the_prefix_in_the_allocation_limit() {
+        for width in [1, 4] {
+            let limit = isize::MAX as usize / width;
+            let count = limit - (PAGE_BYTES / width - 1);
+            assert_eq!(packed_capacity(count, width), Some(limit));
+            assert_eq!(packed_capacity(count + 1, width), None);
+            assert_eq!(packed_capacity(usize::MAX, width), None);
+        }
+        assert_eq!(packed_capacity(32, 0), None);
+        assert_eq!(packed_capacity(32, 2), None);
+    }
 
     #[test]
     fn page_splits_cover_streamed_ranges_at_both_header_offsets() {

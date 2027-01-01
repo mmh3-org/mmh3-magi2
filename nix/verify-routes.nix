@@ -68,7 +68,7 @@ runCommand "magi2-verify-routes"
     verify_crate magi2_io_plan ${source}/io_plan.rs io_plan.json \
       "ReadWorkers::take_slot" plan_readers fits_ram_budget can_skip_step \
       slot_exclusivity gpu_must_release_before_worker_rewrite pool_capacity bucket_rows \
-      convrot_rows convrot_padding vector_tail_rows full_chunk_takes_matrix page_shift page_word_shift page_parts
+      convrot_rows convrot_padding vector_tail_rows full_chunk_takes_matrix page_shift page_word_shift packed_capacity page_parts
     verify_crate magi2_refiner_grid ${source}/refiner_grid.rs refiner_grid.json \
       invert_permutation refiner_voxel_count
 
