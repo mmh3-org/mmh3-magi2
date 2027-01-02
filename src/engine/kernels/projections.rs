@@ -107,20 +107,20 @@ fn output(shape: Vec<i32>) -> MetalKernelOutput {
     }
 }
 
-fn products(x: &Array, weight: &Array, parts: i32) -> Result<Array> {
+fn products(x: &Array, weight: &Array, parts: i32, gain: Option<&Array>) -> Result<Array> {
     let router = x.ndim() == 3;
     let rows = x.shape()[usize::from(router)];
     ensure!((1..=i32::MAX - 127).contains(&rows));
     let [.., k, n] = *weight.shape() else {
         anyhow::bail!("expected a projection matrix")
     };
-    let gain = if n == 24 {
+    let computed = if n == 24 && gain.is_none() {
         Some(super::stream_gain(x)?)
     } else {
         None
     };
     let mut inputs = vec![x, weight];
-    let dot = if let Some(g) = &gain {
+    let dot = if let Some(g) = gain.or(computed.as_ref()) {
         inputs.push(g);
         &STREAM
     } else {
@@ -162,36 +162,44 @@ fn products(x: &Array, weight: &Array, parts: i32) -> Result<Array> {
 pub(in crate::engine) fn router(x: &Array, weight: &Array) -> Result<Array> {
     ensure!(matches!(x.shape(),[16,t,512] if *t>1) && weight.shape() == [16, 512, 256]);
     ensure!(x.dtype() == Dtype::Bfloat16 && weight.dtype() == Dtype::Float32);
-    products(x, weight, 16)
+    products(x, weight, 16, None)
 }
 
-fn matrix(x: &Array, w: &Array) -> Result<Array> {
+fn matrix(x: &Array, w: &Array, gain: Option<&Array>) -> Result<Array> {
     let rows = x.shape()[0];
     if w.shape()[1] == 24 {
-        return products(x, w, 32);
+        return products(x, w, 32, gain);
     }
     // Only the partial block can have a different split count.
     let last = rows % PROJECTION_ROWS as i32;
     let parts = gate_partitions(last as usize) as i32;
     if parts == 4 || rows == last {
-        return products(x, w, parts);
+        return products(x, w, parts, None);
     }
     let cut = rows - last;
     let packed = w.contiguous()?;
-    let start = products(&x.index(..cut), &packed, 4)?;
-    let end = products(&x.index(cut..), &packed, parts)?;
+    let start = products(&x.index(..cut), &packed, 4, None)?;
+    let end = products(&x.index(cut..), &packed, parts, None)?;
     Ok(ops::concatenate(&[start, end], 0)?)
 }
 
-pub(in crate::engine) fn gate(x: &Array, weight: &Array, normalise: bool) -> Result<Array> {
+pub(in crate::engine) fn gate(
+    x: &Array,
+    weight: &Array,
+    normalise: bool,
+    gain: Option<&Array>,
+) -> Result<Array> {
     let expected = if normalise { [24576, 24] } else { [6144, 64] };
     ensure!(weight.shape() == expected && x.ndim() == 2 && x.shape()[1] == expected[0]);
     ensure!(x.dtype() == Dtype::Bfloat16 && weight.dtype() == Dtype::Float32);
     let total = x.shape()[0];
     ensure!(total > 0);
+    if let Some(g) = gain {
+        ensure!(normalise && g.shape() == [total, 1] && g.dtype() == Dtype::Float32);
+    }
     let rows = projection_matrix_rows(total as usize) as i32;
     if rows == total {
-        return matrix(x, weight);
+        return matrix(x, weight, gain);
     }
     // MLX uses a vector reduction when the last 2,048-row block has a single row.
     let last = x.index(rows..).as_type::<f32>()?;
@@ -204,6 +212,7 @@ pub(in crate::engine) fn gate(x: &Array, weight: &Array, normalise: bool) -> Res
     if rows == 0 {
         return Ok(tail);
     }
-    let main = matrix(&x.index(..rows), weight)?;
+    let scale = gain.map(|g| g.index(..rows));
+    let main = matrix(&x.index(..rows), weight, scale.as_ref())?;
     Ok(ops::concatenate(&[main, tail], 0)?)
 }

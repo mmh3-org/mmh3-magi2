@@ -1381,3 +1381,50 @@ mod projection_tests {
         }
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+    proof fn residual_rms_order(slot: int, tid: int)
+        requires
+            0 <= slot < 12, 0 <= tid < 512,
+        ensures ({
+            let quartet = 512 * slot + tid;
+            let original = (slot % 2) * 512 + tid;
+            &&& quartet % 1024 == original
+            &&& quartet / 1024 == slot / 2
+            &&& original / 32 == (slot % 2) * 16 + tid / 32
+            &&& 0 <= original / 32 < 32
+            &&& original % 32 == tid % 32
+        }),
+    {}
+
+    proof fn residual_quartet(quarter: int)
+        requires 0 <= quarter < 6144,
+        ensures ({
+            let stream = quarter / 1536;
+            let j = (quarter % 1536) / 512;
+            let tid = quarter % 512;
+            &&& 0 <= stream < 4
+            &&& 0 <= j < 3
+            &&& 0 <= tid < 512
+            &&& (3 * stream + j) * 512 + tid == quarter
+            &&& quarter < 1536 ==> stream == 0
+        }),
+    {}
+
+    proof fn residual_group(v: int, a: int, t: int, row: int, shared: bool)
+        requires
+            0 < v, 0 <= a, 0 <= t, v + a + t <= i32::MAX as int,
+            0 <= row < v + a + t,
+        ensures ({
+            let group = if shared { 0int } else {
+                (if row >= v { 1int } else { 0int }) + (if row >= v + a { 1int } else { 0int })
+            };
+            &&& 0 <= group < (if shared { 1int } else { 3int })
+            &&& !shared ==> ((group == 0) <==> row < v)
+            &&& !shared ==> ((group == 1) <==> v <= row < v + a)
+            &&& !shared ==> ((group == 2) <==> v + a <= row)
+            &&& row * 6144 + 6143 < u64::MAX as int
+        }),
+    {}
+}

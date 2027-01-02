@@ -25,7 +25,7 @@ use crate::{
     shard::{self, Shard},
 };
 use int4::{RawSlotPool, Weights, has_magi2_experts};
-use layer::{Layer, Sequence};
+use layer::{Layer, Sequence, Streams};
 
 const BLOCK_ROWS: i32 = tiles::PROJECTION_ROWS as i32;
 
@@ -222,8 +222,8 @@ fn run_layer(
     pool: Option<&mut RawSlotPool>,
     step: (u16, Instant),
     index: usize,
-    hidden: Array,
-) -> Result<Array> {
+    hidden: Streams,
+) -> Result<Streams> {
     let (step_idx, start) = step;
     let mut layer = Layer {
         arch: model.arch,
@@ -252,7 +252,8 @@ fn run_layer(
 }
 
 fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
-    let seq = Sequence::new(plan, state.text.shape()[0], model.arch)?;
+    let signed = model.encoding == crate::model::Encoding::Signed;
+    let seq = Sequence::new(plan, state.text.shape()[0], model.arch, signed)?;
     let weights = Weights {
         shard: &model.adapters,
         prefix: String::new(),
@@ -261,7 +262,6 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
     let fixed = state.first.as_ref().map_or(0, |x| x.shape()[0]);
     // Pin dense weights in unified memory only when the user opts into RAM caching; keeping
     // them streamed avoids ~12.5 GiB of persistent MLX allocations and prevents VM compression.
-    let signed = model.encoding == crate::model::Encoding::Signed;
     let streamable = !plan.mlx_experts && has_magi2_experts(model.arch);
     let cache_dense = plan.steps > 1 && plan.ram_cache_layers > 0;
     let mut pinned_routed = 0usize;
@@ -310,8 +310,8 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
         let now = step.time;
         let video = embed(&weights, "video", &state.video, now[0], fixed)?;
         let audio = embed(&weights, "audio", &state.audio, now[1], 0)?;
-        let mut hidden = ops::concatenate(&[&video, &audio, &text], 0)?;
-        hidden.eval()?;
+        let mut hidden = Streams::new(ops::concatenate(&[&video, &audio, &text], 0)?);
+        hidden.values().eval()?;
         drop((video, audio));
 
         if !can_cache {
@@ -328,7 +328,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                 )?;
             }
         } else {
-            let h_in = hidden.clone();
+            let h_in = hidden.values().clone();
             for index in 0..outer {
                 hidden = run_layer(
                     model,
@@ -341,7 +341,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                     hidden,
                 )?;
             }
-            let h_pre = hidden.clone();
+            let h_pre = hidden.values().clone();
             let delta_pre = h_pre.subtract(&h_in)?;
             delta_pre.eval()?;
             drop(h_in);
@@ -357,8 +357,8 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                 {
                     hit = true;
                     consecutive_skips += 1;
-                    hidden = h_pre.add(mid_res)?;
-                    hidden.eval()?;
+                    hidden = Streams::new(h_pre.add(mid_res)?);
+                    hidden.values().eval()?;
                     eprintln!(
                         "step {}/{}  step-cache HIT (rel_l1={rel:.4}, acc={accumulated_diff:.4}, skip layers {}..{})  {:.1}s",
                         i + 1,
@@ -389,7 +389,7 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
                     )?;
                 }
                 if i >= 1 {
-                    let mid_res = hidden.subtract(&h_pre)?;
+                    let mid_res = hidden.values().subtract(&h_pre)?;
                     mid_res.eval()?;
                     cached_delta_pre = Some(delta_pre);
                     cached_mid_residual = Some(mid_res);
@@ -413,8 +413,8 @@ fn denoise(model: &Model, plan: &Plan, state: &mut State) -> Result<()> {
         }
 
         let [v, a, _] = seq.sizes;
-        let dv = velocity(&weights, "video", &hidden.index(..v))?;
-        let da = velocity(&weights, "audio", &hidden.index(v..v + a))?;
+        let dv = velocity(&weights, "video", &hidden.values().index(..v))?;
+        let da = velocity(&weights, "audio", &hidden.values().index(v..v + a))?;
         let audio = if let Some([current, old]) = step.audio_ab2 {
             let prev = previous_audio
                 .as_ref()

@@ -21,7 +21,7 @@ use super::{
         branch_rms, fast_convrot, fused_attn_gate_transpose, fused_convrot_blk256_i8,
         fused_merge_streams, fused_qkv_norm_rope, fused_qkv_norm_rope_i8, fused_sinkhorn,
         fused_swiglu_convrot, fused_swiglu_convrot_blk256_i8, fused_update_streams,
-        fused_v_head_f16, mpp_attn_i8qk_gqa8_gated,
+        fused_v_head_f16, mpp_attn_i8qk_gqa8_gated, residual,
     },
     moe::PrefetchStream,
     row_blocks,
@@ -87,13 +87,14 @@ fn update_streams(x: &Array, matrix: &Array, branch: &Array, post: &Array) -> Re
 pub struct Sequence {
     precision: Precision,
     original: bool,
+    fuse_residuals: bool,
     pub sizes: [i32; 3],
     sine: Array,
     cosine: Array,
 }
 
 impl Sequence {
-    pub fn new(plan: &Plan, text: i32, arch: Architecture) -> Result<Self> {
+    pub fn new(plan: &Plan, text: i32, arch: Architecture, signed: bool) -> Result<Self> {
         let n = arch.hidden / arch.query_heads / 8;
         let bands: Vec<_> = (0..n)
             .map(|i| 10000f32.powf(-(i as f32) / n as f32))
@@ -112,6 +113,7 @@ impl Sequence {
         cosine.eval()?;
         Ok(Self {
             original: plan.mlx_experts,
+            fuse_residuals: signed && !plan.mlx_experts && !plan.w4a8 && arch.hidden == 6144,
             precision: if plan.w4a8 {
                 Precision::W4A8
             } else {
@@ -161,6 +163,21 @@ impl Sequence {
     }
 }
 
+pub(super) struct Streams {
+    values: Array,
+    gain: Option<Array>,
+}
+
+impl Streams {
+    pub(super) fn new(values: Array) -> Self {
+        Self { values, gain: None }
+    }
+
+    pub(super) fn values(&self) -> &Array {
+        &self.values
+    }
+}
+
 pub struct Layer<'a> {
     pub weights: Weights<'a>,
     pub seq: &'a Sequence,
@@ -201,7 +218,13 @@ impl Layer<'_> {
         })
     }
 
-    fn gate_projection(&mut self, key: &str, x: &Array, norm: bool) -> Result<Array> {
+    fn gate_projection(
+        &mut self,
+        key: &str,
+        x: &Array,
+        norm: bool,
+        gain: Option<&Array>,
+    ) -> Result<Array> {
         let wide = !self.seq.precision.is_w4a8();
         let w = if wide {
             self.cache.float(&self.weights, key)?
@@ -217,7 +240,11 @@ impl Layer<'_> {
                     && part.shape()[0] > 0
                     && matrix.shape() == (if norm { [24576, 24] } else { [6144, 64] })
                 {
-                    return super::kernels::projections::gate(&part, &matrix, norm);
+                    let scale = gain.map(|g| {
+                        let start: i32 = self.seq.sizes[..i].iter().sum();
+                        g.index(start..start + part.shape()[0])
+                    });
+                    return super::kernels::projections::gate(&part, &matrix, norm, scale.as_ref());
                 }
                 return row_blocks(part.shape()[0], |range| {
                     let rows = part.index(range);
@@ -313,9 +340,9 @@ impl Layer<'_> {
         )?))
     }
 
-    fn attention(&mut self, input: &Array) -> Result<Array> {
-        let x = self.normalise("attention.pre_norm.weight", input, Dtype::Bfloat16)?;
-        let gate = ops::sigmoid(self.gate_projection("attention.linear_g.weight", &x, false)?)?;
+    fn attention(&mut self, x: Array) -> Result<Array> {
+        let gate =
+            ops::sigmoid(self.gate_projection("attention.linear_g.weight", &x, false, None)?)?;
         let out = if let Some(qkv) = self.packed_qkv(&x)? {
             qkv.attend(&self.cache.bf16(&self.weights, "attention.sinks")?, &gate)?
         } else {
@@ -725,8 +752,7 @@ impl Layer<'_> {
         )
     }
 
-    fn mlp(&mut self, input: &Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
-        let x = self.normalise("mlp.pre_norm.weight", input, Dtype::Bfloat16)?;
+    fn mlp(&mut self, x: Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
         if let Precision::Reference(rot) = &self.seq.precision {
             if !self.routed {
                 return self.outer_ff(rot, &x);
@@ -783,47 +809,74 @@ impl Layer<'_> {
 
     fn residual(
         &mut self,
-        input: &Array,
+        input: &Streams,
         name: &str,
-        f: impl FnOnce(&mut Self, &Array) -> Result<Array>,
-    ) -> Result<Array> {
-        let stream = input.reshape(&[-1, 4, self.arch.hidden as i32])?;
+        norm: &str,
+        f: impl FnOnce(&mut Self, Array) -> Result<Array>,
+    ) -> Result<Streams> {
+        let stream = input.values.reshape(&[-1, 4, self.arch.hidden as i32])?;
         let bias = self.cache.float(&self.weights, &format!("{name}.bias"))?;
         let h = self
-            .gate_projection(&format!("{name}.proj.weight"), input, true)?
+            .gate_projection(
+                &format!("{name}.proj.weight"),
+                &input.values,
+                true,
+                input.gain.as_ref(),
+            )?
             .add(&bias)?;
         let (pre, post, matrix) = if !self.seq.original {
             fused_sinkhorn(&h, !self.seq.precision.is_w4a8())?
         } else {
             reference_sinkhorn(&h)?
         };
+        if self.seq.fuse_residuals {
+            let weight = self
+                .cache
+                .float(&self.weights, norm)?
+                .reshape(&[-1, 6144])?;
+            let x = residual::merge(&stream, &pre, &weight, self.seq.sizes)?;
+            let branch = f(self, x)?;
+            let (values, gain) = residual::update(&stream, &matrix, &branch, &post)?;
+            values.eval()?;
+            return Ok(Streams {
+                values,
+                gain: Some(gain),
+            });
+        }
         if !self.seq.original {
             let rows = fused_merge_streams(&stream, &pre)?;
-            let branch = f(self, &rows)?;
+            let x = self.normalise(norm, &rows, Dtype::Bfloat16)?;
+            let branch = f(self, x)?;
             let out = fused_update_streams(&stream, &matrix, &branch, &post)?
-                .reshape(&[-1, input.shape()[1]])?;
+                .reshape(&[-1, input.values.shape()[1]])?;
             out.eval()?;
-            return Ok(out);
+            return Ok(Streams::new(out));
         }
-        let count = input.shape()[0];
+        let count = input.values.shape()[0];
         let rows = row_blocks(count, |range| {
             mix_rows(&stream.index(range.clone()), &pre.index(range))
         })?;
-        let branch = f(self, &rows)?;
+        let x = self.normalise(norm, &rows, Dtype::Bfloat16)?;
+        let branch = f(self, x)?;
         branch.eval()?;
         drop(rows);
-        row_blocks(count, |range| {
+        let values = row_blocks(count, |range| {
             let out = update_streams(
                 &stream.index(range.clone()),
                 &matrix.index(range.clone()),
                 &branch.index(range.clone()),
                 &post.index(range),
             )?;
-            Ok(out.reshape(&[-1, input.shape()[1]])?)
-        })
+            Ok(out.reshape(&[-1, input.values.shape()[1]])?)
+        })?;
+        Ok(Streams::new(values))
     }
 
-    pub fn run(&mut self, input: Array, pool: Option<&mut RawSlotPool>) -> Result<Array> {
+    pub(super) fn run(
+        &mut self,
+        input: Streams,
+        pool: Option<&mut RawSlotPool>,
+    ) -> Result<Streams> {
         if !self.routed {
             return self.apply(input, None);
         }
@@ -850,13 +903,20 @@ impl Layer<'_> {
         }
     }
 
-    fn apply(&mut self, input: Array, prefetch: Option<PrefetchStream<'_>>) -> Result<Array> {
-        let h = self.residual(&input, "mhc_attn", Self::attention)?;
+    fn apply(&mut self, input: Streams, prefetch: Option<PrefetchStream<'_>>) -> Result<Streams> {
+        let h = self.residual(
+            &input,
+            "mhc_attn",
+            "attention.pre_norm.weight",
+            Self::attention,
+        )?;
         drop(input);
-        self.residual(&h, "mhc_mlp", |layer, x| layer.mlp(x, prefetch))
+        self.residual(&h, "mhc_mlp", "mlp.pre_norm.weight", |layer, x| {
+            layer.mlp(x, prefetch)
+        })
     }
 
-    fn fill_and_apply(&mut self, input: Array, pool: &mut RawSlotPool) -> Result<Array> {
+    fn fill_and_apply(&mut self, input: Streams, pool: &mut RawSlotPool) -> Result<Streams> {
         let worker_weights = self.weights.experts();
         pool.align(&worker_weights)?;
         let a = self.arch;
@@ -871,7 +931,7 @@ impl Layer<'_> {
         let mut workers = plan_readers(8, total_windows);
         let in_flight = 4usize.min(n_slots.saturating_sub(2).max(1));
 
-        std::thread::scope(|scope| -> Result<Array> {
+        std::thread::scope(|scope| {
             let (free_tx, free_rx) = sync_channel::<usize>(n_slots);
             for slot in 0..n_slots {
                 free_tx.send(slot).expect("seed slot pool");
@@ -1068,6 +1128,7 @@ mod tests {
         cosine[boundary..].fill(0.);
         let seq = Sequence {
             original: false,
+            fuse_residuals: false,
             precision: Precision::W4A8,
             sizes: [n - 2, 1, 1],
             sine: Array::from_slice(&sine, &[n, 1, 1]),

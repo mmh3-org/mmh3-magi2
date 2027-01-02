@@ -5,6 +5,7 @@ mod gqa;
 pub(super) mod mlp;
 pub(super) mod projections;
 mod qkv;
+pub(super) mod residual;
 pub(super) use crate::engine::tiles::MAX_ATTENTION_ROWS;
 pub(crate) use expert::{ExpertProjection, ExpertWindow};
 pub(super) use gqa::{PackedQkv, full_gqa};
@@ -2611,7 +2612,14 @@ mod tests {
                     };
                     Ok(input.matmul(&weights)?)
                 })?;
-                exact(&projections::gate(&x, &weights, n == 24)?, &expected)?;
+                exact(&projections::gate(&x, &weights, n == 24, None)?, &expected)?;
+                if n == 24 {
+                    let gain = stream_gain(&x)?;
+                    exact(
+                        &projections::gate(&x, &weights, true, Some(&gain))?,
+                        &expected,
+                    )?;
+                }
             }
         }
         let w = fixture(&[16, 256, 512], 63).transpose_axes(&[0, 2, 1])?;
