@@ -20,7 +20,23 @@ We tested an M5 Max with 128 GiB of unified memory and an internal SSD. The mini
 
 Active time includes work from launch to output for whole clips. The one-pass tests omit text encoding and decoding. The last three rows include the audio decoder and FFmpeg. They reuse the same saved latents and omit sampling. The Mac was shared. Times exclude time paused for other jobs, and runs made at different times can differ in cache state and memory pressure. These are individual observations. Equality is for the measured inputs and software versions.
 
-### Five-second run
+### Comparing samplers at 12.5 and 25 fps
+
+We generated each clip twice on the same 128 GiB M5 Max running macOS 27.3.1. Each pair used the same executable. Only the control added `--mlx-experts`. Both paths used the full signed INT4 checkpoint on the internal SSD, 896 × 512, seed 42, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`. For both skipping-rope pairs we used the same [`jumprope_jp` prompt](https://github.com/hibalos/magi2-single-gpu-bench/blob/53767173c17e93c2914e68997866d469deec9310/prompts/benchmark_prompts.json).
+
+| Scene | Revision | Frames | Frame rate | Original MLX sampler | Specialised sampler | Peak MLX allocation, specialised |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Skipping rope | `10aa070` | 65 | 12.5 fps | 42 min 59.119 s | 25 min 20.783 s | 7.80 GiB |
+| Harbour portrait | `c1ea464` | 65 | 12.5 fps | 43 min 38.602 s | 24 min 37.480 s | 7.08 GiB |
+| Skipping rope | `c1ea464` | 130 | 25 fps | 102 min 52.216 s | 60 min 57.332 s | 12.04 GiB |
+
+Times in the table cover launch through MP4 creation and process exit. They exclude queueing. No run in this table paused. Each timing is a single observation. External GPU activity varied, so these measurements cannot isolate the effect of a particular kernel.
+
+At 25 fps, we excluded step 1 because it includes initialisation and steps 6 and 16 because GPU counters reset during the MLX run. The specialised sampler was faster in all 13 remaining pairs, taking 2,951.547 s against 4,977.320 s in total (40.7% less time). This comparison covers the selected denoising steps only. The largest combined process footprint sampled during the specialised run was 21.98 GiB. Brief peaks between samples can be higher.
+
+For each row, we compared the prompt embeddings, video and audio latents, every decoded RGB frame, all 229,320 stereo sample pairs and the MP4 itself. Every comparison within a row matched byte for byte. The eyes still blur during fast jumps, and motion slows near the end. In the harbour scene, a patch of mist passes over the collar. At 25 fps the harness holds the final frame for one extra frame interval.
+
+### Earlier five-second runs at 12.5 fps
 
 We timed the CLI from launch to exit while generating a clip of a woman skipping rope. We requested five seconds at 896 × 512 and 12.5 fps. The output contains 65 frames (5.20 s) and 44.1 kHz stereo AAC. Every run used the same [`jumprope_jp` prompt](https://github.com/hibalos/magi2-single-gpu-bench/blob/53767173c17e93c2914e68997866d469deec9310/prompts/benchmark_prompts.json), seed 42, signed INT4 weights on the internal SSD, BF16 activations, 16 Euler steps, 16 experts per batch, `--metal-text` and `--metal-decode`.
 
@@ -29,7 +45,7 @@ We timed the CLI from launch to exit while generating a clip of a woman skipping
 | Before expert buffer reuse and attention sharing | 24.2 s | 39 min 49.9 s | 25.4 s | 40 min 39.565 s |
 | With both changes (`c1e37ea`) | 18.4 s | 33 min 58.2 s | 26.3 s | 34 min 42.928 s |
 | With the three-stage expert kernel | 15.9 s | 26 min 39.2 s | 25.3 s | 27 min 20.362 s |
-| Plus the fused QKV projection | 14.6 s | 26 min 5.4 s | 23.0 s | **26 min 42.998 s** |
+| Plus the fused QKV projection | 14.6 s | 26 min 5.4 s | 23.0 s | 26 min 42.998 s |
 | Plus paired attention maxima and fused feed-forward projections | 14.8 s | 26 min 44.4 s | 23.2 s | 27 min 22.411 s |
 
 The totals exclude time waiting to launch. File timestamps give approximate stage times. The last run took 39.413 s longer than the previous one. This comparison does not establish an end-to-end benefit from the last two changes. The sampler reported a peak of 8.12 GiB in MLX allocations in each run. The prompt embeddings, video and audio latents and MP4 files matched byte for byte across the table and with the CPU text encoder and decoder control. A separate run using `--mlx-experts` for the original sampler maths produced exactly the same files. These checks cover the tested input and build settings. Fast jumps softened the eyes and the last three frames showed little movement in all versions.
@@ -100,6 +116,8 @@ nix run . -- generate --models "$models" --prompt-file prompt.txt \
   --width 896 --height 512 --seconds 5 --fps 12.5 --steps 16 \
   --metal-text --metal-decode --seed 42 --out boat-896.mp4
 ```
+
+For the same 5.20 s of output at 25 fps, use `--seconds 5.2 --fps 25` and a different output filename. That produces 130 frames including the final hold. With `--seconds 5 --fps 25` the decoder grid gives 126 frames (5.04 s).
 
 ### Compare speed and fidelity
 
